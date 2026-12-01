@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react'
+import React, { useState, useEffect, useCallback, useRef, useMemo, useId } from 'react'
 import { Field as UiField } from '@/components/ui'
 import { mustData, assertWrite } from '@/lib/supabaseData'
 import { supabase } from '@/lib/supabase'
@@ -21,6 +21,10 @@ import { normalizeDelivery, computeRequiredHours, explainRequiredHours } from '@
 // Shared with the Syllabus Library so both write paths sanitise dates the same
 // way — '' is valid in a form but Postgres rejects it for a date column.
 import { withNullDates } from '@/lib/syllabusTemplates'
+// The optional special section is formatted text. richText.js is the single
+// cleaner for it — used here for the print/PDF output and by the editor.
+import { sanitizeRichHtml, richTextIsEmpty, DEFAULT_SPECIAL_SECTION_TITLE } from '@/lib/richText'
+import RichTextEditor from '@/components/RichTextEditor'
 import ConfirmDialog from '@/components/ConfirmDialog'
 
 // ─── Step Definitions ──────────────────────────────────────────────────────────
@@ -28,7 +32,7 @@ const STEPS = [
   { id: 1, label: 'Course',      desc: 'Select or create course' },
   { id: 2, label: 'Instructor',  desc: 'Instructor details' },
   { id: 3, label: 'Course Info', desc: 'Credits & format' },
-  { id: 4, label: 'Dates',       desc: 'Semester dates' },
+  { id: 4, label: 'Dates',       desc: 'Semester dates & special notes' },
   { id: 5, label: 'Materials',   desc: 'Tools & prerequisites' },
   { id: 6, label: 'Description', desc: 'Outcomes & description' },
   { id: 7, label: 'Grading',     desc: 'Assessment structure' },
@@ -132,6 +136,14 @@ const EMPTY_SYLLABUS = {
   grading_b_min: 80,
   grading_c_min: 70,
   time_commitment_notes: '',
+  // Optional section for one-off things that affect this course this semester
+  // (a tour, a guest speaker). Entered on the Dates step; prints after Course
+  // Information. Blank html = the section does not print at all.
+  special_section_title: '',
+  special_section_html: '',          // cleaned HTML from RichTextEditor (see src/lib/richText.js)
+  // Source semester when the section was carried over by a copy and has not
+  // been reviewed yet (its dates are probably last year's). null = reviewed.
+  special_section_carried_from: null,
   pdf_generated_at: null,
   pdf_generated_count: 0,
 }
@@ -362,6 +374,14 @@ export function generateSyllabusHTML(data, commonSections) {
   const springBreakNote = (data.spring_break_start && data.spring_break_end) ? `<p><strong>Spring Break:</strong> ${fmtDate(data.spring_break_start)} \u2013 ${fmtDate(data.spring_break_end)}</p>` : ''
   const finalsNote = (data.finals_start && data.finals_end) ? `<p>The Final will be taken the week of ${fmtDateShort(data.finals_start)}\u2013${fmtDateShort(data.finals_end)} during class.</p>` : ''
   const timeNote = data.time_commitment_notes || `You should expect to spend two hours outside of class for each hour of lecture and one hour outside of class for each hour of lab. For this course, that means a total expectation of ${(parseInt(data.credits_lecture) || 0) * 2 + (parseInt(data.credits_lab) || 0)} hours per week outside of the classroom. If you do not feel you can fulfill this expectation, you should consider whether this class best fits this term for you.`
+  // Optional special section. Re-cleaned here, every time, so nothing stored
+  // in the database is ever written into the document as-is.
+  const specialHtml = sanitizeRichHtml(data.special_section_html || '')
+  const specialTitle = (data.special_section_title || '').trim() || DEFAULT_SPECIAL_SECTION_TITLE
+  const specialNav = specialHtml ? ` / <a href="#sec-special">${escHtml(specialTitle)}</a>` : ''
+  const specialSection = specialHtml ? `
+  <h2 class="sec-head" id="sec-special">${escHtml(specialTitle)}</h2>
+  <div class="block rt">${specialHtml}</div>` : ''
   const passFail = data.grading_mode === 'pass_fail'
   const assessmentRows = (data.assessments || []).map(a => `<tr><td>${escHtml(a.name)}${a.description ? ` &ndash; <em>${escHtml(a.description)}</em>` : ''}</td><td class="pts">${a.points > 0 ? a.points + ' pts' : '&ndash;'}</td></tr>`).join('\n')
   // Pass/fail: single-column "Required Activity" list, no points / total / letter scale
@@ -451,6 +471,10 @@ export function generateSyllabusHTML(data, commonSections) {
     .grade-table td { padding: 4px 10px; border-bottom: 1px solid #d8e2f0; }
     .grade-table .total td { font-weight: 700; border-top: 2px solid #1a3a5c; background: #e6ecf7 !important; }
     .note { font-size: 8.5pt; color: #666; margin-top: 3px; }
+    /* Optional special section (formatted text from the wizard's Dates step) */
+    .rt h3 { font-size: 13pt; font-weight: 700; color: #1a3a5c; margin-top: 8px; margin-bottom: 4px; page-break-after: avoid; }
+    .rt .rt-large { font-size: 13pt; }
+    .rt a { color: #1155cc; text-decoration: underline; }
     .doc-footer { margin-top: 28px; border-top: 1px solid #bbb; padding-top: 8px; font-size: 8.5pt; color: #444; }
     @media print { .sec-head { page-break-inside: avoid; } }
   </style>
@@ -468,7 +492,7 @@ export function generateSyllabusHTML(data, commonSections) {
       <h1 class="course-title">${escHtml(data.course_id)}: ${escHtml(data.course_name)}</h1>
       <div class="semester-label">${escHtml(data.semester)}</div>
       <p class="official-notice">This syllabus is the official course document. The instructor${hasInstructor2 ? 's reserve' : ' reserves'} the right to make changes to this document. Students will be notified when changes are made.</p>
-      <nav class="nav-line" aria-label="Syllabus sections"><a href="#sec-instructor">Instructor Information</a> / <a href="#sec-course">Course Information</a> / <a href="#sec-college-policies">College Policies &amp; Procedures</a> / <a href="#sec-course-policies">Course Policies &amp; Procedures</a> / <a href="#sec-grading">Grading</a></nav>
+      <nav class="nav-line" aria-label="Syllabus sections"><a href="#sec-instructor">Instructor Information</a> / <a href="#sec-course">Course Information</a>${specialNav} / <a href="#sec-college-policies">College Policies &amp; Procedures</a> / <a href="#sec-course-policies">Course Policies &amp; Procedures</a> / <a href="#sec-grading">Grading</a></nav>
     </div>
   </div>
   <h2 class="sec-head" id="sec-instructor">Instructor Information</h2>
@@ -514,7 +538,7 @@ export function generateSyllabusHTML(data, commonSections) {
     ${data.restricted_to ? `<p>Restricted to the following major(s): ${escHtml(data.restricted_to)}</p>` : ''}
   </div>
   <h3 class="sub-head">Course Description &amp; Outcomes</h3>
-  <div class="block"><p>${escHtml(data.course_description)}</p>${outcomesHtml}</div>
+  <div class="block"><p>${escHtml(data.course_description)}</p>${outcomesHtml}</div>${specialSection}
   <h2 class="sec-head" id="sec-college-policies">College Policies &amp; Procedures</h2>
   <h3 class="sub-head">Academic Integrity</h3><div class="block">${renderSection(get('academic_integrity'))}</div>
   <h3 class="sub-head">Accommodations</h3><div class="block">${renderSection(get('accommodations'))}</div>
@@ -1985,6 +2009,117 @@ const TERM_DATE_MAP = [
   ['finals_end', 'finals_end', 'Finals Week End', false],
 ]
 
+// ─── Special notes section (bottom of Step4Dates) ─────────────────────────────
+// Optional, per syllabus. For one-off things that affect this course this
+// semester — a tour students must be on campus for, a guest speaker. It lives
+// on the Dates step because these are nearly always date-driven, and prints as
+// its own section right after Course Information. Empty = nothing prints.
+//
+// The text is formatted (see RichTextEditor / src/lib/richText.js). When a
+// syllabus is copied to another semester the section comes along, flagged with
+// the semester it came from, and stays flagged until the instructor confirms
+// it still applies or removes it — last year's tour date is almost never right.
+function SpecialSectionEditor({ data, update }) {
+  const uid = useId()
+  const headId = `${uid}-head`
+  const introId = `${uid}-intro`
+  const bodyLabelId = `${uid}-body-label`
+  const bodyHintId = `${uid}-body-hint`
+  const [confirmRemove, setConfirmRemove] = useState(false)
+  const [status, setStatus] = useState('')
+
+  const hasContent = !richTextIsEmpty(data.special_section_html)
+  const carriedFrom = hasContent ? (data.special_section_carried_from || '') : ''
+
+  const markReviewed = () => {
+    update('special_section_carried_from', null)
+    setStatus('Special notes marked as reviewed.')
+  }
+  const removeSection = () => {
+    update('special_section_html', '')
+    update('special_section_title', '')
+    update('special_section_carried_from', null)
+    setConfirmRemove(false)
+    setStatus('Special notes section removed. Nothing extra will print on the syllabus.')
+  }
+
+  return (
+    <section aria-labelledby={headId} aria-describedby={introId} className="border-t border-surface-100 pt-4 space-y-3">
+      <div>
+        <h3 id={headId} className="text-xs font-semibold text-surface-600 uppercase tracking-wide">
+          Special Notes for This Course <span className="normal-case font-normal">(optional)</span>
+        </h3>
+        <p id={introId} className="text-xs text-surface-600 mt-1">
+          For one-off things that affect this course this semester — a tour students must be on campus for, a guest
+          speaker, a required event. It prints as its own section right after Course Information. Leave it empty and
+          nothing is added to the syllabus.
+        </p>
+      </div>
+
+      {carriedFrom && (
+        <div className="flex flex-wrap items-start gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3" role="status">
+          <AlertCircle size={15} className="text-amber-600 shrink-0 mt-0.5" aria-hidden="true" />
+          <p className="flex-1 min-w-[220px] text-xs text-amber-900">
+            <strong>Carried over from {carriedFrom}.</strong> Check that the dates and details below still apply to{' '}
+            {data.semester || 'this semester'}, then confirm — or remove the section if it no longer applies.
+          </p>
+          <div className="flex gap-2 shrink-0">
+            <button type="button" onClick={markReviewed}
+              className="px-3 py-2 min-h-[44px] text-xs font-semibold bg-amber-700 text-white rounded-lg hover:bg-amber-800 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-500 focus-visible:ring-offset-1 inline-flex items-center gap-1.5">
+              <Check size={13} aria-hidden="true" /> Reviewed — keep it
+            </button>
+            <button type="button" onClick={() => setConfirmRemove(true)}
+              className="px-3 py-2 min-h-[44px] text-xs font-semibold bg-white text-amber-900 border border-amber-300 rounded-lg hover:bg-amber-100 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-500 focus-visible:ring-offset-1">
+              Remove section
+            </button>
+          </div>
+        </div>
+      )}
+
+      <Field label="Section Title" hint={`The heading students see. Leave blank to use "${DEFAULT_SPECIAL_SECTION_TITLE}".`}>
+        <TI value={data.special_section_title} onChange={v => update('special_section_title', v)}
+          placeholder={DEFAULT_SPECIAL_SECTION_TITLE} maxLength={80} />
+      </Field>
+
+      <div>
+        <span id={bodyLabelId} className="block text-xs font-semibold text-surface-600 uppercase tracking-wide mb-1">Section Text</span>
+        <RichTextEditor
+          value={data.special_section_html || ''}
+          onChange={html => update('special_section_html', html)}
+          labelledBy={bodyLabelId}
+          describedBy={bodyHintId}
+          placeholder="Type here, or paste from Word or an email…"
+        />
+        <p id={bodyHintId} className="text-xs text-surface-600 mt-1">
+          Pasting from Word or an email keeps bold, italics, underline, larger text, blank lines, lists and links.
+          Colors, fonts, pictures and tables are removed. For a title inside the section choose <strong>Heading</strong> in
+          the text-size box rather than large bold text, so screen readers can find it.
+        </p>
+      </div>
+
+      {hasContent && !carriedFrom && (
+        <button type="button" onClick={() => setConfirmRemove(true)}
+          className="px-3 py-2 min-h-[44px] text-xs font-medium text-surface-700 border border-surface-200 rounded-lg hover:bg-surface-50 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-500 focus-visible:ring-offset-1 inline-flex items-center gap-1.5">
+          <Trash2 size={13} aria-hidden="true" /> Remove section
+        </button>
+      )}
+
+      <span className="sr-only" role="status" aria-live="polite">{status}</span>
+
+      <ConfirmDialog
+        open={confirmRemove}
+        variant="danger"
+        title="Remove the special notes section?"
+        message={<>The title and text are cleared and the section no longer prints on this syllabus. Other semesters are not affected.</>}
+        confirmLabel="Remove section"
+        cancelLabel="Keep it"
+        onConfirm={removeSection}
+        onClose={() => setConfirmRemove(false)}
+      />
+    </section>
+  )
+}
+
 function Step4Dates({ data, update, term, cls, onApplyToClass, onCreateClass }) {
   const runs = data.runs || ((data.semester_length || '16') === '8' ? 'first' : 'full')
 
@@ -2181,6 +2316,9 @@ function Step4Dates({ data, update, term, cls, onApplyToClass, onCreateClass }) 
           ))}
         </div>
       </div>
+
+      {/* Optional one-off notes for this course this semester (tour, guest speaker…) */}
+      <SpecialSectionEditor data={data} update={update} />
     </div>
   )
 }
@@ -3079,6 +3217,11 @@ function Step8Review({ data, commonSections, onGenerate, onDownloadDocx, saving,
     ...(data.course_type === 'online' ? [{ label: 'Online attendance expectations', ok: !!(data.online_attendance_notes || '').trim(), step: 3 }] : []),
     // Federal accessibility requirement: a course photo must have a description
     ...(data.course_photo_url ? [{ label: 'Photo description (alt text)', ok: !!(data.course_photo_alt || '').trim(), step: 2 }] : []),
+    // A special notes section copied from another semester stays flagged until
+    // the instructor confirms it (or removes it) on the Dates step.
+    ...(data.special_section_carried_from && !richTextIsEmpty(data.special_section_html)
+      ? [{ label: `Special notes reviewed (from ${data.special_section_carried_from})`, ok: false, step: 4 }]
+      : []),
   ]
   const missingCount = checks.filter(c => !c.ok).length
   const stepLabel = (id) => STEPS.find(s => s.id === id)?.label || `step ${id}`
@@ -3162,6 +3305,7 @@ function Step8Review({ data, commonSections, onGenerate, onDownloadDocx, saving,
                 ['Points', `${totalPoints} pts`],
                 ['Outcomes', `${(data.student_outcomes||[]).length}`],
                 ...(data.logo_url ? [['Logo', '✓ Embedded']] : []),
+                ...(!richTextIsEmpty(data.special_section_html) ? [['Special notes', '✓ Included']] : []),
               ].map(([k, v]) => (
                 <div key={k} className="flex justify-between gap-2">
                   <span className="text-surface-400 shrink-0">{k}</span>
@@ -3458,6 +3602,11 @@ export default function SyllabusWizard({ onClose, initialCourseId = null, initia
           assessments:         Array.isArray(row.assessments) ? row.assessments : EMPTY_SYLLABUS.assessments,
           grading_mode:        row.grading_mode === 'pass_fail' ? 'pass_fail' : 'graded',
           online_attendance_notes: row.online_attendance_notes || '',
+          // Columns are NULL on every syllabus saved before the special section
+          // existed — normalise so the inputs stay controlled.
+          special_section_title: row.special_section_title || '',
+          special_section_html:  row.special_section_html  || '',
+          special_section_carried_from: row.special_section_carried_from || null,
         }))
       } else if (catalogRow) {
         // No saved template — pre-populate description/outcomes from catalog
@@ -3550,6 +3699,12 @@ export default function SyllabusWizard({ onClose, initialCourseId = null, initia
       updated_by:  user?.email || '',
       created_by:  data.created_by || user?.email || '',
     }
+    // Special section: cleaned once more on the way out, and stored as NULL
+    // when there is nothing to print so "no section" has one representation.
+    const specialHtml = sanitizeRichHtml(payload.special_section_html || '')
+    payload.special_section_html = specialHtml || null
+    payload.special_section_title = (payload.special_section_title || '').trim() || null
+    payload.special_section_carried_from = specialHtml ? (payload.special_section_carried_from || null) : null
     delete payload.id
     const { data: savedRows, error } = await supabase.from('syllabus_templates')
       .upsert(payload, { onConflict: 'course_id,semester' }).select()
@@ -3634,6 +3789,7 @@ export default function SyllabusWizard({ onClose, initialCourseId = null, initia
   }
 
   const handleDuplicate = async (targetSemester) => {
+    const carriesSpecial = !richTextIsEmpty(data.special_section_html)
     const newData = {
       ...data, id: null, semester: targetSemester,
       status: 'active',   // a duplicate is fresh working copy, even if the source was archived
@@ -3642,9 +3798,14 @@ export default function SyllabusWizard({ onClose, initialCourseId = null, initia
       pdf_generated_at: null, pdf_generated_count: 0,
       revised_date: new Date().toISOString().split('T')[0],
       created_by: user?.email || '',
+      // The special notes come along, flagged with where they came from so the
+      // Dates step asks for a review — last semester's tour date is probably wrong.
+      special_section_carried_from: carriesSpecial ? data.semester : null,
     }
     // newData keeps '' so the date inputs render empty; the PAYLOAD gets nulls.
     const payload = withNullDates({ ...newData, updated_at: new Date().toISOString(), updated_by: user?.email || '' })
+    payload.special_section_html = carriesSpecial ? sanitizeRichHtml(data.special_section_html) : null
+    payload.special_section_title = (payload.special_section_title || '').trim() || null
     delete payload.id
     const { data: dupRows, error } = await supabase.from('syllabus_templates')
       .upsert(payload, { onConflict: 'course_id,semester' }).select()
@@ -3655,7 +3816,7 @@ export default function SyllabusWizard({ onClose, initialCourseId = null, initia
     }
     setData(newData)
     setSavedExists(false)
-    toast.success(`Duplicated to ${targetSemester} — dates cleared.`)
+    toast.success(`Duplicated to ${targetSemester} — dates cleared.${carriesSpecial ? ' Special notes were carried over — review them at the bottom of this step.' : ''}`, { duration: carriesSpecial ? 8000 : 4000 })
     setStep(4)
   }
 

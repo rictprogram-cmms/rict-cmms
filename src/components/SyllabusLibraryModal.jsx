@@ -39,7 +39,7 @@ import { useAcademicTerms, useTermActions } from '@/hooks/useAcademicTerms'
 import { useClassActions } from '@/hooks/useSettings'
 import { proposeSameSeasonNextYear, RUNS, fmtDate as fmtTermDate,
          datesForRuns, calendarFromTerm } from '@/lib/academicTerms'
-import { planRollForward, buildSyllabusCopy, templateRuns } from '@/lib/syllabusTemplates'
+import { planRollForward, buildSyllabusCopy, templateRuns, hasSpecialSection } from '@/lib/syllabusTemplates'
 import { normalizeDelivery } from '@/lib/classDelivery'
 import {
   X, Library, Archive, ArchiveRestore, Trash2,
@@ -137,6 +137,8 @@ function RollForwardDialog({ plan, row, alsoArchive, canManageClasses, canManage
               {willHaveTerm
                 ? <>Dates come from the {plan.targetSemester} calendar.</>
                 : <>Dates are left blank and fill in automatically once the {plan.targetSemester} term exists.</>}
+              {' '}A special notes section (a tour, a guest speaker), if this syllabus has one, is carried over too
+              and flagged for review on the Dates step.
             </p>
           </div>
 
@@ -402,6 +404,9 @@ export default function SyllabusLibraryModal({ onClose, onOpenSyllabus }) {
         if (error) throw error
         if (!made || made.length === 0) throw new Error('Copy was blocked — no rows written. Check permissions.')
         done.push(`copied the syllabus to ${plan.targetSemester}`)
+        // Carried, but its dates are last year's — say so rather than let it
+        // ride silently. The wizard keeps it flagged until it is reviewed.
+        if (hasSpecialSection(full)) done.push('carried over its special notes (open the syllabus to review them)')
       }
 
       // 3. Class, when the user may create one. Everything comes from the

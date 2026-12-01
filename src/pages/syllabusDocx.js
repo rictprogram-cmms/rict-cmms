@@ -23,6 +23,9 @@
  *     back under the 9pt floor even when the run size passes.
  *   - Document title / author metadata
  *   - Live hyperlinks (email, Academic Calendar, eServices)
+ *   - The optional special notes section (formatted text from the wizard's
+ *     Dates step) rebuilt as real Word structure — Heading 3 headings, native
+ *     bulleted / numbered lists, live hyperlinks — never as pasted HTML
  *   - A post-build "finalize" pass (fflate) that repairs docx-library output:
  *     unique drawing-object and bookmark IDs (the docx package emits every
  *     wp:docPr and w:bookmarkStart with id="1", a spec violation that makes
@@ -47,6 +50,9 @@ import {
   HorizontalPositionRelativeFrom, VerticalPositionRelativeFrom,
   TextWrappingType, TextWrappingSide,
 } from 'docx'
+// The special notes section is formatted text. richText.js parses it into the
+// same block list the print/PDF output is built from, so the two cannot drift.
+import { htmlToBlocks, DEFAULT_SPECIAL_SECTION_TITLE } from '@/lib/richText'
 // fflate is loaded on demand inside finalizeDocxAccessibility() (see below) so
 // it stays in its own chunk — it's only needed at export time. This also
 // matches courseOutlineDocx.js / CourseProposalWizard.jsx and silences Vite's
@@ -148,6 +154,79 @@ function sectionToDocx(text, numCtx) {
     inNumberList = false
     if (t === t.toUpperCase() && t.length > 3) { out.push(h4(t)); return }
     out.push(p(t))
+  })
+  return out
+}
+
+// ─── Formatted text (special notes section) → docx paragraphs ────────────────
+// Takes the block list from htmlToBlocks() in src/lib/richText.js and builds
+// real Word structure from it:
+//
+//   paragraph   → Paragraph; bold / italic / underline per run, "large" = 13pt
+//   heading     → Heading 3 (13pt bold navy) — a true heading tag in the PDF
+//   bulleted    → native Word bullets      (tagged <L>/<LI>/<Lbl>)
+//   numbered    → native Word numbering, restarting at 1 for each new list
+//   link        → live hyperlink, blue + underlined like the rest of the file
+//   line break  → a soft break inside the same paragraph
+//   blank line  → extra space ABOVE the next paragraph, not an empty paragraph.
+//                 Empty paragraphs are what Word's accessibility checker
+//                 flags ("repeated blank characters") and they become empty
+//                 <P> tags in the PDF; spacing reads the same and tags clean.
+//
+// Sizes mirror the print CSS (.rt h3 / .rt .rt-large = 13pt; body = 10.5pt).
+const RT_LARGE = 26      // half-points → 13pt
+const RT_BLANK = 240     // twips ≈ one line of 10.5pt body text
+function richRuns(runs, { heading = false } = {}) {
+  const out = []
+  ;(runs || []).forEach(run => {
+    if (run.br) { out.push(new TextRun({ break: 1, font: 'Calibri', size: 21 })); return }
+    const style = heading
+      ? { size: RT_LARGE, bold: true, color: NAVY }
+      : { size: run.lg ? RT_LARGE : 21, bold: !!run.b }
+    if (run.i) style.italics = true
+    if (run.href) {
+      out.push(new ExternalHyperlink({
+        link: run.href,
+        children: [new TextRun({ text: run.text, font: 'Calibri', ...style, color: LINKBL, underline: {} })],
+      }))
+      return
+    }
+    if (run.u) style.underline = {}
+    out.push(new TextRun({ text: run.text, font: 'Calibri', ...style }))
+  })
+  return out
+}
+function richTextToDocx(html, numCtx) {
+  const out = []
+  let blanks = 0
+  let prevType = null
+  htmlToBlocks(html).forEach(b => {
+    if (b.type === 'blank') { blanks += 1; prevType = 'blank'; return }
+    const extra = blanks * RT_BLANK
+    blanks = 0
+    if (b.type === 'h') {
+      out.push(new Paragraph({
+        heading: HeadingLevel.HEADING_3,
+        spacing: { before: 160 + extra, after: 80 }, keepNext: true,
+        children: richRuns(b.runs, { heading: true }),
+      }))
+    } else if (b.type === 'ul') {
+      out.push(new Paragraph({
+        numbering: { reference: 'syl-bullets', level: 0 },
+        indent: INDENT, spacing: { before: extra, after: 40 },
+        children: richRuns(b.runs),
+      }))
+    } else if (b.type === 'ol') {
+      if (prevType !== 'ol') numCtx.instance += 1            // each list restarts at 1
+      out.push(new Paragraph({
+        numbering: { reference: 'syl-numbers', level: 0, instance: numCtx.instance },
+        indent: INDENT, spacing: { before: extra, after: 40 },
+        children: richRuns(b.runs),
+      }))
+    } else {
+      out.push(new Paragraph({ spacing: { before: extra, after: 100 }, children: richRuns(b.runs) }))
+    }
+    prevType = b.type
   })
   return out
 }
@@ -443,6 +522,11 @@ export function buildSyllabusDoc(data, commonSections, defaultSections, images =
   const hasInstructor2 = data.instructor2_enabled && data.instructor2_name
   const timeNote = data.time_commitment_notes || `You should expect to spend two hours outside of class for each hour of lecture and one hour outside of class for each hour of lab. For this course, that means a total expectation of ${(parseInt(data.credits_lecture) || 0) * 2 + (parseInt(data.credits_lab) || 0)} hours per week outside of the classroom. If you do not feel you can fulfill this expectation, you should consider whether this class best fits this term for you.`
 
+  // Optional special notes section (wizard Dates step). Parsed once here so
+  // the navigation line and the section itself agree on whether it exists.
+  const specialParas = richTextToDocx(data.special_section_html || '', numCtx)
+  const specialTitle = String(data.special_section_title || '').trim() || DEFAULT_SPECIAL_SECTION_TITLE
+
   const c = []
 
   // ── Revised date (top right) ───────────────────────────────────────────────
@@ -488,6 +572,7 @@ export function buildSyllabusDoc(data, commonSections, defaultSections, images =
   c.push(new Paragraph({ alignment: AlignmentType.CENTER, spacing: { after: 160 }, children: [
     navLink('Instructor Information', 'sec_instructor'), r(' / ', { size: 18 }),
     navLink('Course Information', 'sec_course'), r(' / ', { size: 18 }),
+    ...(specialParas.length ? [navLink(specialTitle, 'sec_special'), r(' / ', { size: 18 })] : []),
     navLink('College Policies & Procedures', 'sec_college_policies'), r(' / ', { size: 18 }),
     navLink('Course Policies & Procedures', 'sec_course_policies'), r(' / ', { size: 18 }),
     navLink('Grading', 'sec_grading'),
@@ -586,6 +671,14 @@ export function buildSyllabusDoc(data, commonSections, defaultSections, images =
     c.push(p([rb('Student Learning Outcomes:')]))
     numCtx.instance += 1
     data.student_outcomes.forEach(o => c.push(numbered(o, numCtx.instance)))
+  }
+
+  // ── Special notes (optional) ───────────────────────────────────────────────
+  // Same position as the print template: its own section between Course
+  // Information and College Policies. Absent entirely when left blank.
+  if (specialParas.length) {
+    c.push(h2(specialTitle, 'sec_special'))
+    c.push(...specialParas)
   }
 
   // ── College Policies & Procedures ──────────────────────────────────────────

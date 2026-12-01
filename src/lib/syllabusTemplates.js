@@ -38,6 +38,18 @@ export function templateRuns(row) {
   return String(row?.semester_length || '16') === '8' ? 'first' : 'full'
 }
 
+/**
+ * Does this template have a special notes section? Deliberately a plain text
+ * test (strip tags and spaces) so this file stays free of the DOM — the wizard
+ * stores NULL when the section is empty, so anything left is real content.
+ */
+export function hasSpecialSection(row) {
+  return String(row?.special_section_html || '')
+    .replace(/<[^>]*>/g, '')
+    .replace(/&nbsp;|\s/g, '')
+    .length > 0
+}
+
 /** Fields that must never be carried onto a copy. */
 const NOT_COPIED = [
   'id', 'created_at', 'created_by',
@@ -55,6 +67,11 @@ const NOT_COPIED = [
  *
  * Drop / withdraw are deliberately NOT carried over: they live on the class
  * record and are specific to a semester, so last year's would be wrong.
+ *
+ * The optional special notes section (a tour, a guest speaker) IS carried
+ * over, but flagged: special_section_carried_from records the semester it came
+ * from, and the wizard asks the instructor to review it — or remove it — on
+ * the Dates step before it stops showing as something to fix.
  */
 export function buildSyllabusCopy(source, targetSemester, targetTerm = null, by = '') {
   const runs = templateRuns(source)
@@ -79,6 +96,9 @@ export function buildSyllabusCopy(source, targetSemester, targetTerm = null, by 
     // Per class, and semester-specific — last year's dates would be wrong.
     last_drop_date: null,
     last_withdraw_date: null,
+    // Carried, but flagged for review (see above). Nothing to flag when the
+    // source has no special section.
+    special_section_carried_from: hasSpecialSection(source) ? (source.semester || null) : null,
     revised_date: new Date().toISOString().split('T')[0],
     pdf_generated_at: null,
     pdf_generated_count: 0,
