@@ -78,6 +78,15 @@ function fmtTemp(c) {
   return `${Math.round(Number(c) * 9 / 5 + 32)} °F`
 }
 
+// Name of the built-in standard TV description (EDID) that setup-kiosk.sh
+// gives a Pi whose TV sends none (2026.12.01).
+const STANDARD_EDID_NAME = 'RICT 1080p'
+
+function tvLabel(name) {
+  if (!name) return ''
+  return name === STANDARD_EDID_NAME ? 'Standard 1080p profile' : name
+}
+
 function fmtMode(m) {
   return m ? String(m).replace('x', ' × ') : ''
 }
@@ -186,6 +195,9 @@ function warningsFor(d, conn) {
   const si = d.screen_info
   if (si && conn.key === 'online' && !d.screen_blanked && d.page_state !== 'blanked') {
     if (si.connected === false) w.push({ Icon: MonitorOff, text: 'No TV detected on the HDMI port — unplugged, or the TV is off' })
+    if (si.connected !== false && !si.tv_name && si.mode === '1024x768') {
+      w.push({ Icon: Monitor, text: "The TV isn't identifying itself, so the Pi fell back to 1024 × 768 — the TV may show black. Update software, then Reboot Pi, to use the standard 1080p profile" })
+    }
     if (si.colour_ok === false) w.push({ Icon: Monitor, text: 'Colour setting was wrong (TV would show black) — being reset automatically' })
     if (si.xrandr_error) w.push({ Icon: AlertTriangle, text: "Couldn't read the screen settings" })
   }
@@ -801,13 +813,17 @@ function ScreenPanel({ d, busy, disabled, onSave, displayName, now }) {
         <span>
           Screen:{' '}
           {si.connected === false ? 'no TV detected'
-            : <>{si.tv_name ? `${si.tv_name} · ` : ''}{fmtMode(si.mode) || 'unknown'}{si.rate ? ` at ${Math.round(Number(si.rate))} Hz` : ''}{si.rotate && si.rotate !== 'normal' ? ` · ${ROTATE_TEXT[si.rotate]?.toLowerCase()}` : ''}</>}
+            : <>{si.tv_name ? `${tvLabel(si.tv_name)} · ` : ''}{fmtMode(si.mode) || 'unknown'}{si.rate ? ` at ${Math.round(Number(si.rate))} Hz` : ''}{si.rotate && si.rotate !== 'normal' ? ` · ${ROTATE_TEXT[si.rotate]?.toLowerCase()}` : ''}</>}
           {pending && <span className="text-surface-600"> — change waiting for next check-in</span>}
         </span>
       </summary>
       <div className="mt-2 pl-6 space-y-2">
         <dl className="grid grid-cols-2 sm:grid-cols-4 gap-x-4 gap-y-1 text-xs">
-          <div><dt className="text-surface-500">TV (as it reports itself)</dt><dd className="text-surface-900">{si.tv_name || 'Not reported'}</dd></div>
+          <div><dt className="text-surface-500">TV (as it reports itself)</dt><dd className="text-surface-900">
+            {si.tv_name === STANDARD_EDID_NAME
+              ? "Doesn't report itself — using the standard 1080p profile"
+              : si.tv_name || 'Not reported'}
+          </dd></div>
           <div><dt className="text-surface-500">TV's preferred</dt><dd className="text-surface-900">{fmtMode(si.preferred) || '—'}</dd></div>
           <div><dt className="text-surface-500">Colour setting</dt><dd className="text-surface-900">{si.colour_ok == null ? '—' : si.colour_ok ? 'Normal' : 'Wrong (black) — resetting'}</dd></div>
           <div><dt className="text-surface-500">HDMI output</dt><dd className="text-surface-900">{si.output || '—'}{si.connected === false ? ' (nothing connected)' : ''}</dd></div>

@@ -46,12 +46,14 @@ RESOLUTION="1920x1080"     # "" = leave whatever the TV reports
 ROTATE="normal"            # normal | left | right | inverted
 REBOOT_TIME="03:30"        # "" = no nightly reboot
 PROTECT_SD="no"
-KIOSK_VERSION="2026.11.25b"
+KIOSK_VERSION="2026.12.01"
 SUPABASE_URL="https://jzzfgafwyxabafaqrnho.supabase.co"
 SUPABASE_ANON_KEY=""       # public key; read from the live CMMS site if not given
 KIOSK_TOKEN=""             # from the CMMS migration output; kept between re-runs
 NO_REBOOT="no"
 QUICK="no"                 # skip the apt update/upgrade (used by remote updates)
+FORCE_EDID="auto"          # auto | on | off — standard 1080p TV description (see below)
+SET_EDID=""
 SET_URL=""; SET_RES=""; SET_ROT=""   # which of these were given on the command line
 
 usage() {
@@ -70,6 +72,11 @@ Options:
   --anon-key KEY        CMMS public (anon) key (normally found automatically)
   --no-reboot           Apply an update without rebooting (restarts the screen instead)
   --quick               Skip the system package upgrade (for remote updates)
+  --edid MODE           auto (default) | on | off. Some TVs never send the Pi
+                        their description (EDID): the Pi then falls back to a
+                        1024x768 PC signal and the TV shows "signal" but black.
+                        auto: use a built-in standard 1080p HDMI description
+                        only when the TV sends none (needs a reboot to apply).
 
 Re-running keeps the page, resolution and rotation from the last run unless
 you pass --url / --resolution / --rotate again.
@@ -89,6 +96,7 @@ while [ $# -gt 0 ]; do
     --anon-key)     SUPABASE_ANON_KEY="$2"; shift 2 ;;
     --no-reboot)    NO_REBOOT="yes"; shift ;;
     --quick)        QUICK="yes"; shift ;;
+    --edid)         FORCE_EDID="$2"; SET_EDID=1; shift 2 ;;
     -h|--help)      usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage; exit 1 ;;
   esac
@@ -105,7 +113,9 @@ if [ -f /etc/rict-kiosk.conf ]; then
   if [ -z "$SET_RES" ] && grep -q '^RESOLUTION=' /etc/rict-kiosk.conf; then RESOLUTION="$(conf_get RESOLUTION)"; fi
   [ -z "$SET_ROT" ] && [ -n "$(conf_get ROTATE)" ] && ROTATE="$(conf_get ROTATE)"
   [ -z "$KIOSK_USER" ] && KIOSK_USER="$(conf_get KIOSK_USER)"
+  [ -z "$SET_EDID" ] && [ -n "$(conf_get FORCE_EDID)" ] && FORCE_EDID="$(conf_get FORCE_EDID)"
 fi
+case "$FORCE_EDID" in auto|on|off) ;; *) die "--edid must be auto, on or off" ;; esac
 
 # ── Sanity checks ───────────────────────────────────────────────────────────
 [ "$(id -u)" -eq 0 ] || die "Run with sudo:  sudo bash $0"
@@ -190,6 +200,8 @@ LOW_MEM_MB=120
 # CMMS check-in (Settings → TV Displays). Blank token = no check-in.
 DEVICE_NAME="$(hostname)"
 KIOSK_USER="$KIOSK_USER"
+# auto | on | off — built-in standard 1080p TV description for TVs that send none
+FORCE_EDID="$FORCE_EDID"
 SUPABASE_URL="$SUPABASE_URL"
 SUPABASE_ANON_KEY="$SUPABASE_ANON_KEY"
 KIOSK_TOKEN="$KIOSK_TOKEN"
@@ -884,6 +896,58 @@ if [ -f "$CMDLINE" ]; then
   fi
 fi
 
+# ── Standard TV description (EDID) for TVs that don't send one ─────────────
+# A TV normally tells the Pi its name and resolutions (EDID). Some TVs never do
+# (seen on two school TVs with direct cables): the Pi then sends a 1024x768
+# PC-style signal and the TV shows "signal" but a black picture. This gives
+# such a Pi a standard 1080p60 HDMI description (with HDMI + audio blocks, so
+# it sends a real HDMI signal). Shows in Settings as TV "RICT 1080p".
+EDID_CHANGED=""
+EDID_DIR=/usr/lib/firmware/edid
+EDID_PARAM="drm.edid_firmware=HDMI-A-1:edid/rict-1080p.bin"
+mkdir -p "$EDID_DIR"
+echo "AP///////wBIdAEAAQAAAAEkAQOAUC14Cu6Ro1RMmSYPUFQhCADRwIHAAQEBAQEBAQEBAQEBAjqAGHE4LUBYLEUAxI4hAAAeAAAA/QAyTB5TEQAKICAgICAgAAAA/ABSSUNUIDEwODBwCiAgAAAAEAAAAAAAAAAAAAAAAAAAAXgCAxdBRJAEAwEjCQcHgwEAAGUDDAAQAAI6gBhxOC1AWCxFAMSOIQAAHgEdAHJR0B4gbihVAMSOIQAAHgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA1g==" | base64 -d > "$EDID_DIR/rict-1080p.bin"
+if [ -d /etc/initramfs-tools/hooks ]; then
+  cat >/etc/initramfs-tools/hooks/rict-edid <<'EOF'
+#!/bin/sh
+# Copy the RICT standard EDID into the initramfs (display driver may load early)
+PREREQ=""
+prereqs() { echo "$PREREQ"; }
+case "$1" in prereqs) prereqs; exit 0 ;; esac
+. /usr/share/initramfs-tools/hook-functions
+mkdir -p "${DESTDIR}/usr/lib/firmware/edid"
+cp /usr/lib/firmware/edid/rict-1080p.bin "${DESTDIR}/usr/lib/firmware/edid/"
+EOF
+  chmod 755 /etc/initramfs-tools/hooks/rict-edid
+fi
+if [ -f "$CMDLINE" ]; then
+  HAD_PARAM=""; grep -q 'drm.edid_firmware=' "$CMDLINE" && HAD_PARAM=1
+  TV_EDID_BYTES=0
+  for f in /sys/class/drm/card*-HDMI-A-1/edid; do
+    [ -r "$f" ] && TV_EDID_BYTES=$(( TV_EDID_BYTES + $(wc -c < "$f") ))
+  done
+  WANT=""
+  case "$FORCE_EDID" in
+    on)   WANT=1 ;;
+    off)  WANT="" ;;
+    auto) if [ -n "$HAD_PARAM" ] || [ "$TV_EDID_BYTES" -eq 0 ]; then WANT=1; fi ;;
+  esac
+  sed -i -E '1 s/ ?drm\.edid_firmware=[^ ]*//' "$CMDLINE"
+  if [ -n "$WANT" ]; then
+    sed -i "1 s|\$| $EDID_PARAM|" "$CMDLINE"
+    [ -z "$HAD_PARAM" ] && EDID_CHANGED=1
+    if [ -z "$HAD_PARAM" ]; then
+      say "The TV sent no description (EDID) — using the standard 1080p one"
+    fi
+  elif [ -n "$HAD_PARAM" ]; then
+    EDID_CHANGED=1
+    say "Standard TV description turned off (--edid off)"
+  fi
+  if [ -n "$EDID_CHANGED" ] && command -v update-initramfs >/dev/null; then
+    update-initramfs -u >/dev/null 2>&1 || warn "update-initramfs failed (the EDID still loads once the system is up)"
+  fi
+fi
+
 # ── Hardware watchdog: reboot automatically if the Pi locks up ─────────────
 say "Enabling the hardware watchdog"
 mkdir -p /etc/systemd/system.conf.d
@@ -945,6 +1009,7 @@ if [ "$NO_REBOOT" = yes ]; then
   systemctl restart rict-kiosk-watchdog
   systemctl restart getty@tty1
   echo "    Boot-time settings (resolution at boot, hardware watchdog) apply at the next reboot."
+  [ -n "$EDID_CHANGED" ] && warn "TV description changed: REBOOT this Pi for it to take effect (Settings → Reboot Pi)."
   echo "    Check with:  kiosk-status"
   exit 0
 fi
