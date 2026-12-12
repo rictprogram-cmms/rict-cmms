@@ -42,6 +42,11 @@
  *   - "Work not complete" button on past-due rows (confirm modal with an
  *     optional instructor-only note); "Undo Work not complete" afterwards
  *   - Active / Archived / All view toggle (aria-pressed buttons with counts)
+ *   - Requests / By student toggle: "By student" swaps the list for the
+ *     per-student report (AbsenceStudentReport — what is outstanding, past
+ *     due / missing and closed for each student; print, CSV, Excel). A
+ *     student's name on a request card opens that student's report.
+ *     Read-only; gated by the same review_requests permission.
  *   - "Nth late this semester" chip on late-submission cards
  *   - Instructor-only follow-up notes per request (absence_request_notes,
  *     RLS-hidden from students)
@@ -73,6 +78,8 @@ import { useAuth } from '@/contexts/AuthContext'
 import { usePermissions } from '@/hooks/usePermissions'
 import { useDialogA11y } from '@/hooks/useDialogA11y'
 import RejectionModal from '@/components/RejectionModal'
+import AbsenceStudentReport from '@/components/AbsenceStudentReport'
+import { semesterOf, semesterSortKey } from '@/lib/absenceStudentReport'
 import {
   useAbsenceRequests,
   useAbsenceRequestNotes,
@@ -111,30 +118,9 @@ function formatWeekLabel(weekStartStr) {
   return `Week of ${d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}`
 }
 
-/**
- * Semester label for a date-only string, matching the classes-table naming
- * convention ("Spring 2026"). Derived from the date so every request gets a
- * semester even when no class was selected: Jan-Jun = Spring, Jul-Dec = Fall
- * (no summer term).
- */
-function semesterOf(dateStr) {
-  if (!dateStr) return null
-  const d = new Date(dateStr + 'T00:00:00')
-  if (isNaN(d.getTime())) return null
-  // RICT has no summer term: Jan–Jun = Spring, Jul–Dec = Fall. (Fall classes
-  // start in August; a late-August absence must land in Fall, not "Summer".)
-  const m = d.getMonth()
-  const season = m <= 5 ? 'Spring' : 'Fall'
-  return `${season} ${d.getFullYear()}`
-}
-
-// Sort key for "Season Year" labels — newest first when sorted descending.
-function semesterSortKey(label) {
-  if (!label) return 0
-  const [season, year] = label.split(' ')
-  const rank = season === 'Spring' ? 1 : season === 'Summer' ? 2 : 3
-  return (parseInt(year, 10) || 0) * 10 + rank
-}
+// semesterOf / semesterSortKey live in src/lib/absenceStudentReport.js so the
+// request list and the By-student report always agree on which term a request
+// belongs to (Jan–Jun = Spring, Jul–Dec = Fall; no summer term).
 
 function formatHours(h) {
   const n = Number(h) || 0
@@ -1530,6 +1516,7 @@ function RequestCard({
   onApprove, onReject, onToggleMakeup, onToggleWorkReceived, onDelete,
   onMarkNotComplete = () => {}, onUndoNotComplete = () => {},
   classEndDate = null, lateOrdinal = null, notes = null, onAddNote, onDeleteNote,
+  onOpenStudent = null,
 }) {
   const late = isLateSubmission(req)
   const hrs = Number(req.hours_missed) || 0
@@ -1546,10 +1533,26 @@ function RequestCard({
           <div className="w-7 h-7 rounded-full bg-surface-100 flex items-center justify-center flex-shrink-0">
             <User size={13} className="text-surface-500" aria-hidden="true" />
           </div>
-          <div className="min-w-0">
-            <p className="text-sm font-medium text-surface-900 truncate">{req.user_name || req.user_email}</p>
-            <p className="text-[11px] text-surface-400 truncate">{req.user_email}</p>
-          </div>
+          {isReviewer && onOpenStudent ? (
+            <button
+              type="button"
+              onClick={() => onOpenStudent(req)}
+              title="Open this student's report"
+              className="min-w-0 text-left rounded-md px-1 -mx-1 min-h-[44px] flex flex-col justify-center hover:bg-surface-50
+                focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-500"
+            >
+              <span className="text-sm font-medium text-surface-900 truncate max-w-full underline decoration-surface-300 underline-offset-2">
+                {req.user_name || req.user_email}
+              </span>
+              <span className="text-[11px] text-surface-400 truncate max-w-full">{req.user_email}</span>
+              <span className="sr-only"> — open this student's report</span>
+            </button>
+          ) : (
+            <div className="min-w-0">
+              <p className="text-sm font-medium text-surface-900 truncate">{req.user_name || req.user_email}</p>
+              <p className="text-[11px] text-surface-400 truncate">{req.user_email}</p>
+            </div>
+          )}
         </div>
         <div className="flex items-center gap-2 flex-shrink-0 flex-wrap justify-end">
           <TypeBadge req={req} />
@@ -1862,6 +1865,11 @@ export default function AbsenceRequestPage() {
   const [showMyPast, setShowMyPast] = useState(false)
   const myPastRegionId = useId()
 
+  // Instructor panel: the request list, or the per-student report
+  const [panelView, setPanelView] = useState('requests')  // 'requests' | 'students'
+  const [reportStudent, setReportStudent] = useState('')  // '' = all students, else lower-cased e-mail
+  const [reportFocusKey, setReportFocusKey] = useState(0)
+
   // Instructor filters
   const [viewFilter, setViewFilter] = useState('Active')  // 'Active' | 'Archived' | 'All'
   const [statusFilter, setStatusFilter] = useState('All') // default: show every status
@@ -2042,6 +2050,15 @@ export default function AbsenceRequestPage() {
     }
   }, [deleteRequest, deleteTarget])
 
+  // A student's name on a request card → that student's report (same term).
+  const handleOpenStudentReport = useCallback((req) => {
+    const email = (req?.user_email || '').toLowerCase()
+    if (!email) return
+    setReportStudent(email)
+    setPanelView('students')
+    setReportFocusKey(k => k + 1)
+  }, [])
+
   const anySaving = saving || notesSaving
 
   // ── Permission gate ─────────────────────────────────────────────────────────
@@ -2120,13 +2137,40 @@ export default function AbsenceRequestPage() {
                   <MessageSquareText size={16} className="text-amber-600" aria-hidden="true" />
                 </div>
                 <div>
-                  <h2 className="font-semibold text-surface-900">All Requests</h2>
+                  <h2 className="font-semibold text-surface-900">
+                    {panelView === 'students' ? 'Report by Student' : 'All Requests'}
+                  </h2>
                   <p className="text-xs text-surface-400">
                     {pendingCount} pending review
                   </p>
                 </div>
               </div>
+              {/* Requests list / per-student report */}
+              <div role="group" aria-label="Show the request list or the report by student" className="inline-flex flex-wrap rounded-lg border border-surface-200 bg-surface-50 p-0.5">
+                {[
+                  { key: 'requests', label: 'Requests', Icon: MessageSquareText },
+                  { key: 'students', label: 'By student', Icon: Users },
+                ].map(({ key, label, Icon }) => (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => setPanelView(key)}
+                    aria-pressed={panelView === key}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md min-h-[44px]
+                      focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-500 ${
+                        panelView === key
+                          ? 'bg-white text-surface-900 shadow-sm border border-surface-200'
+                          : 'text-surface-600 hover:text-surface-900 hover:bg-white/60 border border-transparent'
+                      }`}
+                  >
+                    <Icon size={12} aria-hidden="true" />
+                    {label}
+                  </button>
+                ))}
+              </div>
             </div>
+
+            {panelView === 'requests' && (<>
 
             {/* Active / Archived / All — archived = nothing left to do */}
             <div role="group" aria-label="Show active or archived requests" className="inline-flex flex-wrap rounded-lg border border-surface-200 bg-surface-50 p-0.5">
@@ -2234,10 +2278,27 @@ export default function AbsenceRequestPage() {
             <p role="status" aria-live="polite" className="sr-only">
               {filteredRequests.length} {viewFilter === 'All' ? '' : `${viewFilter.toLowerCase()} `}request{filteredRequests.length !== 1 ? 's' : ''} shown
             </p>
+            </>)}
           </div>
 
+          {/* Report by student (read-only) */}
+          {panelView === 'students' && (
+            <AbsenceStudentReport
+              requests={requests}
+              loading={loading}
+              semester={semesterFilter}
+              semesterOptions={semesterOptions}
+              onSemesterChange={(v) => { setSemesterFilter(v); setWeekFilter('All') }}
+              student={reportStudent}
+              onStudentChange={setReportStudent}
+              notesByRequest={notesByRequest}
+              classEndFor={endDateFor}
+              focusKey={reportFocusKey}
+            />
+          )}
+
           {/* Results */}
-          {loading ? (
+          {panelView !== 'requests' ? null : loading ? (
             <div className="p-12 flex items-center justify-center gap-2 text-surface-400 text-sm">
               <Loader2 size={16} className="animate-spin" aria-hidden="true" /> Loading requests…
             </div>
@@ -2275,6 +2336,7 @@ export default function AbsenceRequestPage() {
                   notes={notesByRequest[req.request_id] || []}
                   onAddNote={handleAddNote}
                   onDeleteNote={handleDeleteNote}
+                  onOpenStudent={handleOpenStudentReport}
                 />
               ))}
             </div>
