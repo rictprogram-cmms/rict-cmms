@@ -407,10 +407,17 @@ function StudentView() {
             <p className="text-sm font-medium text-surface-700">
               {stats.isComplete ? (
                 <span className="text-emerald-600 flex items-center gap-1 justify-center"><CheckCircle2 size={16} aria-hidden="true" /> Complete!</span>
-              ) : (
+              ) : stats.remaining > 0 ? (
                 <>{fmtHoursMin(stats.remaining)} remaining</>
+              ) : (
+                <>{fmtHoursMin(stats.creditedHours)} of {fmtHoursMin(stats.totalRequired)} counted</>
               )}
             </p>
+            {stats.missedHours > 0 && (
+              <p className="text-xs text-red-700 mt-1">
+                {fmtHoursMin(stats.missedHours)} of the 1st half was missed and can no longer be made up
+              </p>
+            )}
             {stats.pendingHours > 0 && (
               <p className="text-xs text-amber-600 mt-1 flex items-center gap-1 justify-center">
                 <Clock size={12} aria-hidden="true" /> {fmtHoursMin(stats.pendingHours)} pending approval
@@ -428,7 +435,13 @@ function StudentView() {
           <div className="space-y-3">
             <div className="flex items-center justify-between">
               <span className="text-xs text-surface-500">Requirement</span>
-              <span className="text-sm font-medium text-surface-800">{stats.midpointRequired}h by Week {stats.midpointWeek}</span>
+              <span className="text-sm font-medium text-surface-800">
+                {stats.midpointRequired}h {stats.secondHalfStart ? `before ${formatWindowDate(stats.secondHalfStart)}` : `by Week ${stats.midpointWeek}`}
+              </span>
+            </div>
+            <div className="flex items-center justify-between">
+              <span className="text-xs text-surface-500">Worked in 1st Half</span>
+              <span className="text-sm font-bold text-purple-700">{fmtHoursMin(stats.firstHalfHours)}</span>
             </div>
             <div className="flex items-center justify-between">
               <span className="text-xs text-surface-500">Current Week</span>
@@ -438,6 +451,11 @@ function StudentView() {
               <span className="text-xs text-surface-500">Status</span>
               <MidpointBadge status={stats.midpointStatus} />
             </div>
+            {stats.carriedHours > 0 && stats.secondHalfApplies && (
+              <p className="text-xs text-surface-500">
+                {fmtHoursMin(stats.carriedHours)} extra carries into the 2nd half.
+              </p>
+            )}
           </div>
         </div>
         )}
@@ -451,12 +469,19 @@ function StudentView() {
           <div className="space-y-3">
             <div className="flex items-center justify-between">
               <span className="text-xs text-surface-500">Requirement</span>
-              <span className="text-sm font-medium text-surface-800">{stats.secondHalfTarget}h (Weeks {stats.midpointWeek + 1}–{stats.midpointWeek * 2})</span>
+              <span className="text-sm font-medium text-surface-800">
+                {stats.secondHalfTarget}h {stats.secondHalfStart ? `from ${formatWindowDate(stats.secondHalfStart)}` : `(Weeks ${stats.midpointWeek + 1}–${stats.midpointWeek * 2})`}
+              </span>
             </div>
             <div className="flex items-center justify-between">
               <span className="text-xs text-surface-500">Earned toward 2nd Half</span>
               <span className="text-sm font-bold text-indigo-600">{fmtHoursMin(stats.secondHalfHours)}</span>
             </div>
+            {stats.carriedHours > 0 && (
+              <p className="text-xs text-surface-500">
+                {fmtHoursMin(stats.secondHalfWorked)} worked in the 2nd half + {fmtHoursMin(stats.carriedHours)} carried from the 1st half.
+              </p>
+            )}
             <div className="flex items-center justify-between">
               <span className="text-xs text-surface-500">Status</span>
               <SecondHalfBadge status={stats.secondHalfStatus} hours={stats.secondHalfHours} target={stats.secondHalfTarget} />
@@ -490,6 +515,14 @@ function StudentView() {
           </div>
         </div>
       </div>
+      )}
+
+      {/* How halves are counted */}
+      {stats.hasRequirement && stats.totalRequired > 0 && (
+        <p className="text-xs text-surface-600">
+          Hours count toward the half they were worked in. Extra 1st-half hours carry into the 2nd half,
+          but 2nd-half hours cannot make up a missed 1st half. You are complete when each half is met.
+        </p>
       )}
 
       {/* How to Log Hours Info */}
@@ -620,19 +653,28 @@ function StudentView() {
 
 // ─── Midpoint Badge ──────────────────────────────────────────────────────────
 
-function MidpointBadge({ status }) {
+function MidpointBadge({ status, hours, target }) {
+  // 'overdue' = the 1st half ended short. It cannot be made up later, so it
+  // reads "Missed" (the status key is unchanged).
   const configs = {
     met:      { icon: CheckCircle2, label: 'Met',      bg: 'bg-emerald-50', text: 'text-emerald-700', border: 'border-emerald-200' },
     on_track: { icon: TrendingUp,   label: 'On Track', bg: 'bg-blue-50',    text: 'text-blue-700',    border: 'border-blue-200'    },
     at_risk:  { icon: AlertTriangle,label: 'At Risk',  bg: 'bg-amber-50',   text: 'text-amber-700',   border: 'border-amber-200'   },
-    overdue:  { icon: XCircle,      label: 'Overdue',  bg: 'bg-red-50',     text: 'text-red-700',     border: 'border-red-200'     },
+    overdue:  { icon: XCircle,      label: 'Missed',   bg: 'bg-red-50',     text: 'text-red-700',     border: 'border-red-200'     },
   }
   const c = configs[status] || configs.on_track
   const Icon = c.icon
-  return (
+  const badge = (
     <span className={`inline-flex items-center gap-1 text-xs px-2 py-0.5 rounded-full border font-medium ${c.bg} ${c.text} ${c.border}`}>
-      <Icon size={12} /> {c.label}
+      <Icon size={12} aria-hidden="true" /> {c.label}
     </span>
+  )
+  if (hours === undefined || target === undefined) return badge
+  return (
+    <div className="flex flex-col items-center gap-0.5">
+      {badge}
+      <span className="text-[10px] text-surface-500">{fmtHoursMin(hours)}/{fmtHoursMin(target)}</span>
+    </div>
   )
 }
 
@@ -1067,9 +1109,16 @@ function InstructorView() {
           <strong>Requirements:</strong> {settings.midpointHours}h per half
           &nbsp;·&nbsp; Based on enrolled classes with volunteer requirement
           &nbsp;·&nbsp; Currently Week {summary.currentWeek}
-          {summary.noRequirement > 0 && (
-            <span className="text-purple-500"> &nbsp;·&nbsp; {summary.noRequirement} student{summary.noRequirement !== 1 ? 's' : ''} with no requirement</span>
+          {settings.secondHalfStart && (
+            <> &nbsp;·&nbsp; 2nd half starts {formatWindowDate(settings.secondHalfStart)}{settings.splitSource === 'term' ? ' (term calendar)' : ''}</>
           )}
+          {summary.noRequirement > 0 && (
+            <span className="text-purple-700"> &nbsp;·&nbsp; {summary.noRequirement} student{summary.noRequirement !== 1 ? 's' : ''} with no requirement</span>
+          )}
+          <span className="block text-xs text-purple-800 mt-1">
+            Hours count toward the half they were worked in. Extra 1st-half hours carry into the 2nd half;
+            a missed 1st half stays missed. A student is Complete only when both halves are met.
+          </span>
         </div>
       </div>
 
@@ -1160,19 +1209,25 @@ function InstructorView() {
                         )}
                       </td>
                       <td className="px-4 py-3">
-                        <div className="flex items-center gap-2">
-                          <MiniProgressBar progress={s.progress} />
-                          <span className="text-xs font-medium text-surface-500 w-8 text-right">{s.progress}%</span>
-                        </div>
+                        {s.hasRequirement && s.totalRequired > 0 ? (
+                          <div className="flex items-center gap-2">
+                            <MiniProgressBar progress={s.progress} />
+                            <span className="text-xs font-medium text-surface-500 w-8 text-right">{s.progress}%</span>
+                          </div>
+                        ) : (
+                          <span className="text-xs text-surface-500">N/A</span>
+                        )}
                       </td>
                       <td className="px-4 py-3 text-center">
-                        {s.midpointApplies ? <MidpointBadge status={s.midpointStatus} /> : <span className="text-xs text-surface-300">N/A</span>}
+                        {s.midpointApplies
+                          ? <MidpointBadge status={s.midpointStatus} hours={s.firstHalfHours} target={settings.midpointHours} />
+                          : <span className="text-xs text-surface-500">N/A</span>}
                       </td>
                       <td className="px-4 py-3 text-center">
                         {s.secondHalfApplies ? (
                           <SecondHalfBadge status={s.secondHalfStatus} hours={s.secondHalfHours} target={settings.midpointHours} />
                         ) : (
-                          <span className="text-xs text-surface-300">N/A</span>
+                          <span className="text-xs text-surface-500">N/A</span>
                         )}
                       </td>
                       <td className="px-4 py-3 text-center"><OverallStatusBadge status={s.overallStatus} /></td>
@@ -1242,6 +1297,7 @@ function OverallStatusBadge({ status }) {
     on_track: { label: 'On Track', bg: 'bg-blue-50',    text: 'text-blue-700',    border: 'border-blue-200'   },
     at_risk:  { label: 'At Risk',  bg: 'bg-amber-50',   text: 'text-amber-700',   border: 'border-amber-200'  },
     behind:   { label: 'Behind',   bg: 'bg-red-50',     text: 'text-red-700',     border: 'border-red-200'    },
+    no_requirement: { label: 'No requirement', bg: 'bg-surface-50', text: 'text-surface-600', border: 'border-surface-200' },
   }
   const c = configs[status] || configs.on_track
   return (
@@ -1249,6 +1305,15 @@ function OverallStatusBadge({ status }) {
       {c.label}
     </span>
   )
+}
+
+/** Tailwind classes for a status pill on the printed report (shared by all three pills). */
+function reportPillClass(status) {
+  if (status === 'met' || status === 'complete') return 'bg-emerald-50 text-emerald-700 border-emerald-200'
+  if (status === 'on_track') return 'bg-blue-50 text-blue-700 border-blue-200'
+  if (status === 'at_risk') return 'bg-amber-50 text-amber-700 border-amber-200'
+  if (status === 'overdue' || status === 'behind') return 'bg-red-50 text-red-700 border-red-200'
+  return 'bg-surface-50 text-surface-600 border-surface-200' // pending, not_applicable, no_requirement
 }
 
 
@@ -1259,7 +1324,7 @@ function SecondHalfBadge({ status, hours, target }) {
     met:      { label: 'Met',         bg: 'bg-emerald-50', text: 'text-emerald-700', border: 'border-emerald-200' },
     on_track: { label: 'On Track',    bg: 'bg-blue-50',    text: 'text-blue-700',    border: 'border-blue-200'   },
     at_risk:  { label: 'At Risk',     bg: 'bg-amber-50',   text: 'text-amber-700',   border: 'border-amber-200'  },
-    overdue:  { label: 'Overdue',     bg: 'bg-red-50',     text: 'text-red-700',     border: 'border-red-200'    },
+    overdue:  { label: 'Not Met',     bg: 'bg-red-50',     text: 'text-red-700',     border: 'border-red-200'    },
     pending:  { label: '—',           bg: 'bg-surface-50',  text: 'text-surface-400', border: 'border-surface-200' },
   }
   const c = configs[status] || configs.pending
@@ -1269,14 +1334,14 @@ function SecondHalfBadge({ status, hours, target }) {
         {c.label}
       </span>
       {status !== 'pending' && (
-        <span className="text-[10px] text-surface-400">{fmtHoursMin(hours)}/{fmtHoursMin(target)}</span>
+        <span className="text-[10px] text-surface-500">{fmtHoursMin(hours)}/{fmtHoursMin(target)}</span>
       )}
     </div>
   )
 }
 
 function secondHalfStatusLabel(status) {
-  const map = { met: '✓ Met', on_track: 'On Track', at_risk: 'At Risk', overdue: 'Overdue', pending: '—' }
+  const map = { met: '✓ Met', on_track: 'On Track', at_risk: 'At Risk', overdue: 'Not Met', pending: '—', not_applicable: 'N/A' }
   return map[status] || '—'
 }
 
@@ -2273,6 +2338,7 @@ function VolunteerReportModal({ students, settings, summary, onClose, onGenerate
           totalRequired: settings.totalHoursRequired,
           midpointHours: settings.midpointHours,
           midpointWeek: settings.midpointWeek,
+          secondHalfStart: settings.secondHalfStart || '',
           currentWeek: summary.currentWeek,
         },
         classSummary: {
@@ -2420,14 +2486,18 @@ function VolunteerReportView({ reportData, onClose }) {
   })
 
   const overallStatusLabel = (status) => {
-    const map = { complete: 'Complete', on_track: 'On Track', at_risk: 'At Risk', behind: 'Behind' }
+    const map = { complete: 'Complete', on_track: 'On Track', at_risk: 'At Risk', behind: 'Behind', no_requirement: 'No requirement' }
     return map[status] || 'On Track'
   }
 
   const midpointStatusLabel = (status) => {
-    const map = { met: 'Met', on_track: 'On Track', at_risk: 'At Risk', overdue: 'Overdue' }
+    const map = { met: 'Met', on_track: 'On Track', at_risk: 'At Risk', overdue: 'Missed', not_applicable: 'N/A' }
     return map[status] || 'On Track'
   }
+
+  // Required hours for one student: their own total, or a dash when no
+  // enrolled class requires volunteer hours.
+  const requiredLabel = (s) => (s.hasRequirement && s.totalRequired > 0 ? fmtHoursMin(s.totalRequired) : '—')
 
   return (
     <div className="p-4 lg:p-6 max-w-5xl mx-auto print:p-0 print:max-w-none">
@@ -2479,7 +2549,15 @@ function VolunteerReportView({ reportData, onClose }) {
             </div>
             <div>
               <span className="text-surface-500">1st Half:</span>{' '}
-              <span className="font-bold text-surface-900">{fmtHoursMin(requirements.midpointHours)} by Week {requirements.midpointWeek}</span>
+              <span className="font-bold text-surface-900">
+                {fmtHoursMin(requirements.midpointHours)} {requirements.secondHalfStart ? `before ${formatWindowDate(requirements.secondHalfStart)}` : `by Week ${requirements.midpointWeek}`}
+              </span>
+            </div>
+            <div>
+              <span className="text-surface-500">2nd Half:</span>{' '}
+              <span className="font-bold text-surface-900">
+                {fmtHoursMin(requirements.midpointHours)}{requirements.secondHalfStart ? ` from ${formatWindowDate(requirements.secondHalfStart)}` : ''}
+              </span>
             </div>
             <div>
               <span className="text-surface-500">Current Week:</span>{' '}
@@ -2540,9 +2618,10 @@ function VolunteerReportView({ reportData, onClose }) {
                       {fmtHoursMin(s.approvedHours)}
                     </td>
                     <td className="px-3 py-2 text-center text-surface-600">
-                      {fmtHoursMin(s.totalRequired || requirements.totalRequired)}
+                      {requiredLabel(s)}
                     </td>
                     <td className="px-3 py-2 text-center">
+                      {!(s.hasRequirement && s.totalRequired > 0) ? <span className="text-xs text-surface-500">N/A</span> : (
                       <div className="flex items-center gap-2 justify-center">
                         <div className="w-16 h-1.5 rounded-full bg-surface-200 overflow-hidden">
                           <div
@@ -2552,38 +2631,26 @@ function VolunteerReportView({ reportData, onClose }) {
                         </div>
                         <span className="text-xs font-medium text-surface-600 w-8">{s.progress}%</span>
                       </div>
+                      )}
                     </td>
                     <td className="px-3 py-2 text-center text-xs font-medium">
-                      <span className={`px-1.5 py-0.5 rounded-full border text-[10px] font-medium ${
-                        s.midpointStatus === 'met' ? 'bg-emerald-50 text-emerald-700 border-emerald-200' :
-                        s.midpointStatus === 'on_track' ? 'bg-blue-50 text-blue-700 border-blue-200' :
-                        s.midpointStatus === 'at_risk' ? 'bg-amber-50 text-amber-700 border-amber-200' :
-                        'bg-red-50 text-red-700 border-red-200'
-                      }`}>
+                      <span className={`px-1.5 py-0.5 rounded-full border text-[10px] font-medium ${reportPillClass(s.midpointStatus)}`}>
                         {midpointStatusLabel(s.midpointStatus)}
                       </span>
+                      {s.midpointApplies && (
+                        <div className="text-[10px] text-surface-500 mt-0.5">{fmtHoursMin(s.firstHalfHours)}/{fmtHoursMin(requirements.midpointHours)}</div>
+                      )}
                     </td>
                     <td className="px-3 py-2 text-center text-xs font-medium">
-                      <span className={`px-1.5 py-0.5 rounded-full border text-[10px] font-medium ${
-                        s.secondHalfStatus === 'met' ? 'bg-emerald-50 text-emerald-700 border-emerald-200' :
-                        s.secondHalfStatus === 'on_track' ? 'bg-blue-50 text-blue-700 border-blue-200' :
-                        s.secondHalfStatus === 'at_risk' ? 'bg-amber-50 text-amber-700 border-amber-200' :
-                        s.secondHalfStatus === 'overdue' ? 'bg-red-50 text-red-700 border-red-200' :
-                        'bg-surface-50 text-surface-400 border-surface-200'
-                      }`}>
+                      <span className={`px-1.5 py-0.5 rounded-full border text-[10px] font-medium ${reportPillClass(s.secondHalfStatus)}`}>
                         {secondHalfStatusLabel(s.secondHalfStatus)}
                       </span>
-                      {s.secondHalfStatus !== 'pending' && (
-                        <div className="text-[10px] text-surface-400 mt-0.5">{fmtHoursMin(s.secondHalfHours)}/{fmtHoursMin(requirements.midpointHours)}</div>
+                      {s.secondHalfApplies && s.secondHalfStatus !== 'pending' && (
+                        <div className="text-[10px] text-surface-500 mt-0.5">{fmtHoursMin(s.secondHalfHours)}/{fmtHoursMin(requirements.midpointHours)}</div>
                       )}
                     </td>
                     <td className="px-3 py-2 text-center">
-                      <span className={`px-1.5 py-0.5 rounded-full border text-[10px] font-medium ${
-                        s.overallStatus === 'complete' ? 'bg-emerald-50 text-emerald-700 border-emerald-200' :
-                        s.overallStatus === 'on_track' ? 'bg-blue-50 text-blue-700 border-blue-200' :
-                        s.overallStatus === 'at_risk' ? 'bg-amber-50 text-amber-700 border-amber-200' :
-                        'bg-red-50 text-red-700 border-red-200'
-                      }`}>
+                      <span className={`px-1.5 py-0.5 rounded-full border text-[10px] font-medium ${reportPillClass(s.overallStatus)}`}>
                         {overallStatusLabel(s.overallStatus)}
                       </span>
                     </td>
@@ -2615,14 +2682,9 @@ function VolunteerReportView({ reportData, onClose }) {
               </div>
               <div className="text-right">
                 <div className="text-2xl font-bold text-emerald-600">{fmtHoursMin(s.approvedHours)}</div>
-                <div className="text-xs text-surface-400">of {fmtHoursMin(s.totalRequired || requirements.totalRequired)} required</div>
+                <div className="text-xs text-surface-500">{s.hasRequirement && s.totalRequired > 0 ? `of ${fmtHoursMin(s.totalRequired)} required` : 'no hours required'}</div>
                 <div className="mt-1">
-                  <span className={`text-[10px] px-2 py-0.5 rounded-full border font-medium ${
-                    s.overallStatus === 'complete' ? 'bg-emerald-50 text-emerald-700 border-emerald-200' :
-                    s.overallStatus === 'on_track' ? 'bg-blue-50 text-blue-700 border-blue-200' :
-                    s.overallStatus === 'at_risk' ? 'bg-amber-50 text-amber-700 border-amber-200' :
-                    'bg-red-50 text-red-700 border-red-200'
-                  }`}>
+                  <span className={`text-[10px] px-2 py-0.5 rounded-full border font-medium ${reportPillClass(s.overallStatus)}`}>
                     {overallStatusLabel(s.overallStatus)}
                   </span>
                 </div>
@@ -2637,18 +2699,23 @@ function VolunteerReportView({ reportData, onClose }) {
               </div>
               <div>
                 <div className="text-xs text-surface-500 mb-0.5">Progress</div>
-                <div className="text-base font-bold text-surface-800">{s.progress}%</div>
+                <div className="text-base font-bold text-surface-800">{s.hasRequirement && s.totalRequired > 0 ? `${s.progress}%` : 'N/A'}</div>
               </div>
               <div>
                 <div className="text-xs text-surface-500 mb-0.5">1st Half</div>
-                <div className="text-base font-bold text-surface-800">{midpointStatusLabel(s.midpointStatus)}</div>
+                <div className="text-base font-bold text-surface-800">
+                  {midpointStatusLabel(s.midpointStatus)}
+                  {s.midpointApplies && (
+                    <span className="text-xs font-normal text-surface-500 ml-1">({fmtHoursMin(s.firstHalfHours)}/{fmtHoursMin(requirements.midpointHours)})</span>
+                  )}
+                </div>
               </div>
               <div>
                 <div className="text-xs text-surface-500 mb-0.5">2nd Half</div>
                 <div className="text-base font-bold text-surface-800">
                   {secondHalfStatusLabel(s.secondHalfStatus)}
-                  {s.secondHalfStatus !== 'pending' && (
-                    <span className="text-xs font-normal text-surface-400 ml-1">({fmtHoursMin(s.secondHalfHours)}/{fmtHoursMin(requirements.midpointHours)})</span>
+                  {s.secondHalfApplies && s.secondHalfStatus !== 'pending' && (
+                    <span className="text-xs font-normal text-surface-500 ml-1">({fmtHoursMin(s.secondHalfHours)}/{fmtHoursMin(requirements.midpointHours)})</span>
                   )}
                 </div>
               </div>

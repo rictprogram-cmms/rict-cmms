@@ -51,6 +51,7 @@
 import { mondayKeyOf } from '@/lib/closureProration'
 import { requestWeekMonday, weekRangeOf } from '@/lib/weeklySignupStatus'
 import { workDueState, ordinal, makeupWeekOf } from '@/hooks/useAbsenceRequests'
+import { computeVolunteerStanding, bucketHoursByHalf, studentRequirement } from '@/lib/volunteerStanding'
 
 // ─── Constants ───────────────────────────────────────────────────────────────
 
@@ -901,77 +902,59 @@ export function checkUnacknowledged({ checkouts, nowMs }) {
 // ═════════════════════════════════════════════════════════════════════════════
 
 /**
- * Volunteer standing — mirrors useVolunteerOverview() in useVolunteerHours.js
- * (kept in step by hand; the overview hook's helpers are not exported).
+ * Volunteer standing — the SAME calculation as the Volunteer Hours page: both
+ * call computeVolunteerStanding() in src/lib/volunteerStanding.js, so they
+ * cannot drift apart. Hours are credited to the half they were worked in,
+ * 1st-half extras carry forward, a missed 1st half stays missed, and Complete
+ * means every applicable half is met.
  *
  * @param {Object} p
- * @param {number} p.approvedHours      approved Volunteer + Club Activity hours in the counting window
+ * @param {Array}  p.approvedRows       approved Volunteer + Club Activity time_clock rows in the counting window ({ punch_in, total_hours })
  * @param {number} p.pendingHours       pending volunteer requests
  * @param {string[]} p.studentCourseIds enrolled course ids
  * @param {Array} p.qualifyingClasses   [{ course_id, period: 'first'|'second'|'full' }]
- * @param {Object} p.settings           { totalHoursRequired, midpointHours, midpointWeek, semesterStart }
- * @param {number} p.currentWeek        1-based week number of the semester
+ * @param {Object} p.settings           { midpointHours }
+ * @param {string} p.secondHalfStart    YYYY-MM-DD — first day of the 2nd half (term calendar)
+ * @param {string} p.semesterEnd        YYYY-MM-DD — last day hours count
+ * @param {string} p.today              YYYY-MM-DD
  */
-export function volunteerStanding({ approvedHours, pendingHours, studentCourseIds, qualifyingClasses, settings, currentWeek }) {
-  const s = settings || {}
-  const enrolled = (qualifyingClasses || []).filter(c => (studentCourseIds || []).includes(c.course_id))
-  const hasRequirement = enrolled.length > 0
-  const coversFirst = enrolled.some(c => c.period === 'first' || c.period === 'full')
-  const coversSecond = enrolled.some(c => c.period === 'second' || c.period === 'full')
-  const midpointHours = Number(s.midpointHours) || 0
-  const midpointWeek = Number(s.midpointWeek) || 8
-  const totalRequired = hasRequirement ? (coversFirst ? midpointHours : 0) + (coversSecond ? midpointHours : 0) : (Number(s.totalHoursRequired) || 0)
-  const midpointApplies = hasRequirement ? coversFirst : true
-  const secondHalfApplies = hasRequirement ? coversSecond : true
-  const approved = round2(approvedHours)
-  const isComplete = totalRequired > 0 ? approved >= totalRequired : true
-  const pastMidpoint = currentWeek > midpointWeek
-
-  let midpointStatus = 'not_applicable'
-  if (midpointApplies) {
-    midpointStatus = 'on_track'
-    if (approved >= midpointHours) midpointStatus = 'met'
-    else if (pastMidpoint) midpointStatus = 'overdue'
-    else if (currentWeek >= midpointWeek - 2) midpointStatus = 'at_risk'
-  }
-  let overallStatus = 'on_track'
-  if (isComplete || !hasRequirement || totalRequired === 0) overallStatus = 'complete'
-  else if (midpointApplies && midpointStatus === 'overdue') overallStatus = 'behind'
-  else if (midpointApplies && midpointStatus === 'at_risk') overallStatus = 'at_risk'
-
-  const totalWeeks = midpointWeek * 2
-  const secondElapsed = Math.max(0, currentWeek - midpointWeek)
-  const secondTotal = totalWeeks - midpointWeek
-  const secondHours = secondHalfApplies ? round2(Math.max(0, approved - (midpointApplies ? midpointHours : 0))) : 0
-  let secondHalfStatus = 'not_applicable'
-  if (secondHalfApplies) {
-    secondHalfStatus = 'pending'
-    if (pastMidpoint) {
-      if (secondHours >= midpointHours) secondHalfStatus = 'met'
-      else if (secondElapsed >= secondTotal) secondHalfStatus = 'overdue'
-      else if (secondElapsed >= secondTotal - 2) secondHalfStatus = 'at_risk'
-      else secondHalfStatus = 'on_track'
-    }
-  }
-  if (!midpointApplies && secondHalfApplies && !isComplete) {
-    if (secondHalfStatus === 'overdue') overallStatus = 'behind'
-    else if (secondHalfStatus === 'at_risk') overallStatus = 'at_risk'
-  }
-  return { approvedHours: approved, pendingHours: round2(pendingHours), totalRequired, remaining: Math.max(0, round2(totalRequired - approved)),
-    hasRequirement, midpointStatus, secondHalfStatus, overallStatus, isComplete }
+export function volunteerStanding({ approvedRows, pendingHours, studentCourseIds, qualifyingClasses, settings, secondHalfStart, semesterEnd, today }) {
+  const reqs = studentRequirement(studentCourseIds, qualifyingClasses)
+  const worked = bucketHoursByHalf(approvedRows, secondHalfStart)
+  return computeVolunteerStanding({
+    firstHalfWorked: worked.first,
+    secondHalfWorked: worked.second,
+    pendingHours,
+    hasRequirement: reqs.hasRequirement,
+    coversFirst: reqs.coversFirst,
+    coversSecond: reqs.coversSecond,
+    hoursPerHalf: Number(settings?.midpointHours) || 0,
+    secondHalfStart, semesterEnd, today,
+  })
 }
 
 /** 31. Volunteer hours standing (counts 1 when behind, 0 otherwise; at-risk is shown but not counted). */
 export function checkVolunteer({ volunteer }) {
   const v = volunteer
-  const label = { complete: 'Complete', on_track: 'On track', at_risk: 'At risk', behind: 'Behind' }
+  const label = { complete: 'Complete', on_track: 'On track', at_risk: 'At risk', behind: 'Behind', no_requirement: 'No requirement' }
+  const halfWord = { met: 'met', on_track: 'on track', at_risk: 'at risk', overdue: 'missed', pending: 'not started', not_applicable: 'n/a' }
+  const secondWord = { ...halfWord, overdue: 'not met' }
+  let detail = 'No enrolled class requires volunteer hours this term.'
+  if (v?.hasRequirement) {
+    const parts = []
+    if (v.midpointApplies) parts.push(`1st half: ${halfWord[v.midpointStatus] || v.midpointStatus} (${fmtHours(v.firstHalfHours)} of ${fmtHours(v.midpointRequired)} worked in the 1st half)`)
+    if (v.secondHalfApplies) parts.push(`2nd half: ${secondWord[v.secondHalfStatus] || v.secondHalfStatus} (${fmtHours(v.secondHalfHours)} of ${fmtHours(v.secondHalfTarget)}${v.carriedHours > 0 ? `, incl. ${fmtHours(v.carriedHours)} carried from the 1st half` : ''})`)
+    detail = parts.join('; ') + '.'
+  }
   const items = v ? [{
     date: '', week: '',
-    label: `${label[v.overallStatus] || v.overallStatus} — ${fmtHours(v.approvedHours)} of ${fmtHours(v.totalRequired)} hours approved${v.pendingHours > 0 ? ` (+${fmtHours(v.pendingHours)} pending)` : ''}`,
-    detail: v.hasRequirement ? `Midpoint: ${v.midpointStatus.replace(/_/g, ' ')}; second half: ${v.secondHalfStatus.replace(/_/g, ' ')}.` : 'No enrolled class requires volunteer hours this term.',
+    label: v.hasRequirement
+      ? `${label[v.overallStatus] || v.overallStatus} — ${fmtHours(v.approvedHours)} approved, ${fmtHours(v.totalRequired)} required${v.pendingHours > 0 ? ` (+${fmtHours(v.pendingHours)} pending)` : ''}`
+      : `No requirement — ${fmtHours(v.approvedHours)} approved${v.pendingHours > 0 ? ` (+${fmtHours(v.pendingHours)} pending)` : ''}`,
+    detail,
   }] : []
   return makeCheck({ id: 'volunteer', num: 31, section: 'program', label: 'Volunteer hours', severity: v?.overallStatus === 'behind' ? 'high' : v?.overallStatus === 'at_risk' ? 'medium' : 'info', counts: true,
-    help: 'Same standing as the Volunteer Hours page. Counts as one event when Behind.',
+    help: 'Same standing as the Volunteer Hours page: hours count toward the half they were worked in, extra 1st-half hours carry into the 2nd half, and both halves must be met. Counts as one event when Behind.',
     summary: v ? (label[v.overallStatus] || v.overallStatus) : '' }, items, { count: v?.overallStatus === 'behind' ? 1 : 0, status: v?.overallStatus || '' })
 }
 

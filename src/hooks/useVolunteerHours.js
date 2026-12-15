@@ -5,6 +5,9 @@ import { subscribeWithReconnect } from '@/lib/supabaseRealtime'
 import { useAuth } from '@/contexts/AuthContext'
 import { generateSafeTcId } from '@/utils/generateSafeTcId'
 import { resolveVolunteerWindow } from '@/lib/volunteerWindow'
+import {
+  computeVolunteerStanding, bucketHoursByHalf, classPeriod, studentRequirement, fallbackSecondHalfStart,
+} from '@/lib/volunteerStanding'
 import toast from 'react-hot-toast'
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -102,60 +105,16 @@ async function generateTerRequestId() {
 
 // ─── Class Period Detection ─────────────────────────────────────────────────
 
-/**
- * Determine which half of the semester a class falls in.
- * Returns 'first', 'second', or 'full'.
- *
- * We compute a midpoint date from semesterStart + midpointWeek weeks.
- * - Class ends on or before midpoint date → first half
- * - Class starts after midpoint date → second half
- * - Otherwise → full semester (spans both halves)
- */
-function getClassPeriod(cls, semesterStart, midpointWeek) {
-  if (!cls.start_date || !cls.end_date || !semesterStart || !midpointWeek) return 'full'
-
-  // Midpoint date = start of the week *after* the midpoint week
-  // e.g. if semesterStart is Jan 12 and midpointWeek is 8,
-  // midpointDate = Jan 12 + (8 * 7) = Mar 9 (Monday of week 9)
-  const semStart = new Date(semesterStart + 'T00:00:00')
-  const midpointDate = new Date(semStart)
-  midpointDate.setDate(midpointDate.getDate() + (midpointWeek * 7))
-
-  const classEnd = new Date(cls.end_date + 'T00:00:00')
-  const classStart = new Date(cls.start_date + 'T00:00:00')
-
-  if (classEnd < midpointDate) return 'first'
-  if (classStart >= midpointDate) return 'second'
-  return 'full'
-}
-
-/**
- * Given a student's enrolled course IDs and the qualifying classes,
- * compute their personalized volunteer requirement.
- */
-function getStudentRequirements(studentCourseIds, qualifyingClasses, hoursPerHalf) {
-  if (!studentCourseIds || studentCourseIds.length === 0 || !qualifyingClasses || qualifyingClasses.length === 0) {
-    return { totalRequired: 0, midpointApplies: false, secondHalfApplies: false, hasRequirement: false }
-  }
-
-  // Find which qualifying classes this student is enrolled in
-  const enrolled = qualifyingClasses.filter(c => studentCourseIds.includes(c.course_id))
-  if (enrolled.length === 0) {
-    return { totalRequired: 0, midpointApplies: false, secondHalfApplies: false, hasRequirement: false }
-  }
-
-  const coversFirst = enrolled.some(c => c.period === 'first' || c.period === 'full')
-  const coversSecond = enrolled.some(c => c.period === 'second' || c.period === 'full')
-  const totalRequired = (coversFirst ? hoursPerHalf : 0) + (coversSecond ? hoursPerHalf : 0)
-
-  return { totalRequired, midpointApplies: coversFirst, secondHalfApplies: coversSecond, hasRequirement: true }
-}
+// Which half a class falls in, which halves a student owes, and the standing
+// itself all live in src/lib/volunteerStanding.js (shared with the
+// Accountability Report). Halves are split at settings.secondHalfStart, which
+// comes from the term calendar — see src/lib/volunteerWindow.js.
 
 /**
  * Fetch active classes that have requires_volunteer_hours = true,
  * and annotate each with its period ('first', 'second', 'full').
  */
-async function fetchQualifyingClasses(semesterStart, midpointWeek) {
+async function fetchQualifyingClasses(secondHalfStart) {
   const todayStr = new Date().toISOString().substring(0, 10)
   const { data, error } = await supabase
     .from('classes')
@@ -171,7 +130,7 @@ async function fetchQualifyingClasses(semesterStart, midpointWeek) {
 
   return (data || []).map(cls => ({
     ...cls,
-    period: getClassPeriod(cls, semesterStart, midpointWeek),
+    period: classPeriod(cls, secondHalfStart),
   }))
 }
 
@@ -189,6 +148,9 @@ export function useVolunteerSettings() {
     countStart: '',
     countEnd: '',
     includesBreak: false,
+    secondHalfStart: '',   // first day of the 2nd half (term calendar)
+    splitSource: 'weeks',  // 'term' | 'weeks'
+    termName: '',
   })
   const [loading, setLoading] = useState(true)
 
@@ -219,11 +181,16 @@ export function useVolunteerSettings() {
       //    to the day after the previous term ended, so summer hours roll
       //    into Fall and winter-break hours roll into Spring.
       const win = await resolveVolunteerWindow()
+      const midpointWeek = parseInt(map.volunteer_midpoint_week) || 8
 
       setSettings({
         totalHoursRequired: parseFloat(map.volunteer_semester_total_hours) || 10,
         midpointHours: parseFloat(map.volunteer_midpoint_hours) || 5,
-        midpointWeek: parseInt(map.volunteer_midpoint_week) || 8,
+        midpointWeek,
+        // Hours worked before this date are 1st-half hours; on/after, 2nd-half.
+        secondHalfStart: win.secondHalfStart || fallbackSecondHalfStart(win.semesterStart, midpointWeek),
+        splitSource: win.splitSource || 'weeks',
+        termName: win.termName || '',
         currentSemester: win.currentSemester,
         semesterStart: win.semesterStart,
         semesterEnd: win.semesterEnd,
@@ -249,6 +216,8 @@ export function useVolunteerSettings() {
           fetchSettings()
         }
       })
+      // The 2nd-half date comes from the term calendar (Settings → Terms).
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'academic_terms' }, () => { fetchSettings() })
     , { tag: 'VolunteerHours', onReconnect: fetchSettings })
   }, [fetchSettings])
 
@@ -283,7 +252,7 @@ export function useVolunteerData() {
       const semEnd = settings.countEnd || settings.semesterEnd || toDateStr(new Date())
 
       // 0. Fetch qualifying classes (requires_volunteer_hours = true)
-      const qClasses = await fetchQualifyingClasses(settings.semesterStart, settings.midpointWeek)
+      const qClasses = await fetchQualifyingClasses(settings.secondHalfStart)
       setQualifyingClasses(qClasses)
 
       // 1. All completed volunteer + club activity time_clock entries (approval_status = 'Approved').
@@ -337,7 +306,7 @@ export function useVolunteerData() {
     } finally {
       setLoading(false)
     }
-  }, [profile?.email, settings.semesterStart, settings.semesterEnd, settings.countStart, settings.countEnd])
+  }, [profile?.email, settings.semesterStart, settings.semesterEnd, settings.countStart, settings.countEnd, settings.secondHalfStart])
 
   useEffect(() => {
     if (!settingsLoading) fetchData()
@@ -356,78 +325,37 @@ export function useVolunteerData() {
   const stats = useMemo(() => {
     // Parse student's enrolled course IDs from profile
     const studentCourseIds = (profile?.classes || '').split(',').map(c => c.trim()).filter(Boolean)
-    const reqs = getStudentRequirements(studentCourseIds, qualifyingClasses, settings.midpointHours)
+    const reqs = studentRequirement(studentCourseIds, qualifyingClasses)
 
-    // If no qualifying classes found but qualifyingClasses haven't loaded yet, fall back to settings
-    const totalRequired = reqs.hasRequirement ? reqs.totalRequired : settings.totalHoursRequired
-    const midpointApplies = reqs.hasRequirement ? reqs.midpointApplies : true
-    const secondHalfApplies = reqs.hasRequirement ? reqs.secondHalfApplies : true
-
-    const approvedHours = entries.reduce((sum, e) => sum + (parseFloat(e.total_hours) || 0), 0)
+    // Hours are credited to the half they were WORKED in (by punch date);
+    // 1st-half extras carry forward, a missed 1st half stays missed, and
+    // Complete means every applicable half is met. See volunteerStanding.js.
+    const worked = bucketHoursByHalf(entries, settings.secondHalfStart)
     const pendingHours = pendingEntries.reduce((sum, e) => sum + (parseFloat(e.total_hours) || 0), 0)
-    const remaining = Math.max(0, totalRequired - approvedHours)
-    const progress = totalRequired > 0
-      ? Math.min(100, Math.round((approvedHours / totalRequired) * 100))
-      : 0
-    const isComplete = totalRequired > 0 ? approvedHours >= totalRequired : true
+    const standing = computeVolunteerStanding({
+      firstHalfWorked: worked.first,
+      secondHalfWorked: worked.second,
+      pendingHours,
+      hasRequirement: reqs.hasRequirement,
+      coversFirst: reqs.coversFirst,
+      coversSecond: reqs.coversSecond,
+      hoursPerHalf: settings.midpointHours,
+      secondHalfStart: settings.secondHalfStart,
+      semesterEnd: settings.countEnd || settings.semesterEnd,
+    })
 
     const currentWeek = getWeekNumber(settings.semesterStart)
-    const pastMidpoint = currentWeek > settings.midpointWeek
-    const atMidpoint = currentWeek === settings.midpointWeek
-
-    // ── Midpoint tracking ──
-    const midpointRequired = midpointApplies ? settings.midpointHours : 0
-    const midpointMet = !midpointApplies || approvedHours >= midpointRequired
-    let midpointStatus = 'not_applicable'
-    if (midpointApplies) {
-      midpointStatus = 'on_track'
-      if (midpointMet) midpointStatus = 'met'
-      else if (pastMidpoint) midpointStatus = 'overdue'
-      else if (currentWeek >= settings.midpointWeek - 2) midpointStatus = 'at_risk'
-    }
-
-    // ── Second-half tracking ──
-    const secondHalfTarget = secondHalfApplies ? settings.midpointHours : 0
-    const secondHalfHours = secondHalfApplies ? Math.max(0, approvedHours - (midpointApplies ? settings.midpointHours : 0)) : 0
-    const secondHalfProgress = secondHalfTarget > 0
-      ? Math.min(100, Math.round((secondHalfHours / secondHalfTarget) * 100))
-      : 0
-    const totalSemesterWeeks = settings.midpointWeek * 2
-    const secondHalfWeeksElapsed = Math.max(0, currentWeek - settings.midpointWeek)
-    const secondHalfTotalWeeks = totalSemesterWeeks - settings.midpointWeek
-
-    let secondHalfStatus = 'not_applicable'
-    if (secondHalfApplies) {
-      secondHalfStatus = 'pending'
-      if (pastMidpoint || atMidpoint) {
-        if (secondHalfHours >= secondHalfTarget) secondHalfStatus = 'met'
-        else if (secondHalfWeeksElapsed >= secondHalfTotalWeeks) secondHalfStatus = 'overdue'
-        else if (secondHalfWeeksElapsed >= secondHalfTotalWeeks - 2) secondHalfStatus = 'at_risk'
-        else secondHalfStatus = 'on_track'
-      }
-    }
 
     return {
-      approvedHours: roundToMinute(approvedHours),
-      pendingHours: roundToMinute(pendingHours),
-      remaining: roundToMinute(remaining),
-      progress,
-      isComplete,
+      ...standing,
+      // A student with no requirement sees the "No volunteer hours required"
+      // card (hasRequirement false). The Dashboard tile still reads
+      // totalRequired, so keep the program default there as it always has.
+      totalRequired: standing.hasRequirement ? standing.totalRequired : settings.totalHoursRequired,
       currentWeek,
-      pastMidpoint,
-      atMidpoint,
-      midpointMet,
-      midpointStatus,
-      totalRequired,
-      midpointRequired,
-      midpointApplies,
+      atMidpoint: currentWeek === settings.midpointWeek,
       midpointWeek: settings.midpointWeek,
-      secondHalfTarget,
-      secondHalfHours: roundToMinute(secondHalfHours),
-      secondHalfProgress,
-      secondHalfStatus,
-      secondHalfApplies,
-      hasRequirement: reqs.hasRequirement,
+      secondHalfStart: settings.secondHalfStart,
     }
   }, [entries, pendingEntries, settings, profile?.classes, qualifyingClasses])
 
@@ -676,7 +604,7 @@ export function useVolunteerOverview() {
       )
 
       // 1b. Fetch qualifying classes (requires_volunteer_hours = true)
-      const qClasses = await fetchQualifyingClasses(settings.semesterStart, settings.midpointWeek)
+      const qClasses = await fetchQualifyingClasses(settings.secondHalfStart)
 
       // 2. Fetch ALL volunteer + club activity time_clock entries for the semester.
       // Club Activity total_hours is already credited (0.25x actual), so summing both entry_types is correct.
@@ -696,13 +624,15 @@ export function useVolunteerOverview() {
         .eq('status', 'Pending')
         .or('entry_type.eq.Volunteer,entry_type.eq.Club Activity,class_id.eq.VOLUNTEER,class_id.eq.CLUB_ACTIVITY'), 'time_entry_requests.select')
 
-      // Build lookup maps
-      const approvedByEmail = {}
+      // Build lookup maps. Approved rows are grouped per student so each
+      // student's hours can be split by the half they were worked in.
+      const approvedRowsByEmail = {}
       ;(tcData || []).forEach(r => {
         const email = r.user_email
         if (!email) return
         if (r.approval_status === 'Approved') {
-          approvedByEmail[email] = (approvedByEmail[email] || 0) + (parseFloat(r.total_hours) || 0)
+          if (!approvedRowsByEmail[email]) approvedRowsByEmail[email] = []
+          approvedRowsByEmail[email].push(r)
         }
       })
 
@@ -713,72 +643,27 @@ export function useVolunteerOverview() {
         pendingReqByEmail[email] = (pendingReqByEmail[email] || 0) + (parseFloat(r.total_hours) || 0)
       })
 
-      const currentWeek = getWeekNumber(settings.semesterStart)
-      const pastMidpoint = currentWeek > settings.midpointWeek
-
       const studentSummaries = allStudents.map(s => {
         // Parse this student's enrolled course IDs
         const studentCourseIds = (s.classes || '').split(',').map(c => c.trim()).filter(Boolean)
-        const reqs = getStudentRequirements(studentCourseIds, qClasses, settings.midpointHours)
+        const reqs = studentRequirement(studentCourseIds, qClasses)
 
-        // Use per-student requirement, or fall back to global settings if no qualifying classes data
-        const totalRequired = reqs.hasRequirement ? reqs.totalRequired : settings.totalHoursRequired
-        const midpointApplies = reqs.hasRequirement ? reqs.midpointApplies : true
-        const secondHalfApplies = reqs.hasRequirement ? reqs.secondHalfApplies : true
-
-        const approvedHours = roundToMinute(approvedByEmail[s.email] || 0)
-        const pendingHours = roundToMinute(pendingReqByEmail[s.email] || 0)
-        const remaining = Math.max(0, totalRequired - approvedHours)
-        const progress = totalRequired > 0
-          ? Math.min(100, Math.round((approvedHours / totalRequired) * 100))
-          : 0
-        const isComplete = totalRequired > 0 ? approvedHours >= totalRequired : true
-
-        // Midpoint tracking
-        const midpointRequired = midpointApplies ? settings.midpointHours : 0
-        const midpointMet = !midpointApplies || approvedHours >= midpointRequired
-        let midpointStatus = 'not_applicable'
-        if (midpointApplies) {
-          midpointStatus = 'on_track'
-          if (midpointMet) midpointStatus = 'met'
-          else if (pastMidpoint) midpointStatus = 'overdue'
-          else if (currentWeek >= settings.midpointWeek - 2) midpointStatus = 'at_risk'
-        }
-
-        let overallStatus = 'on_track'
-        if (isComplete) overallStatus = 'complete'
-        else if (!reqs.hasRequirement || totalRequired === 0) overallStatus = 'complete'
-        else if (midpointApplies && midpointStatus === 'overdue') overallStatus = 'behind'
-        else if (midpointApplies && midpointStatus === 'at_risk') overallStatus = 'at_risk'
-
-        // Second-half tracking
-        const secondHalfTarget = secondHalfApplies ? settings.midpointHours : 0
-        const secondHalfHours = secondHalfApplies
-          ? roundToMinute(Math.max(0, approvedHours - (midpointApplies ? settings.midpointHours : 0)))
-          : 0
-        const secondHalfProgress = secondHalfTarget > 0
-          ? Math.min(100, Math.round((secondHalfHours / secondHalfTarget) * 100))
-          : 0
-        const totalSemesterWeeks = settings.midpointWeek * 2
-        const secondHalfWeeksElapsed = Math.max(0, currentWeek - settings.midpointWeek)
-        const secondHalfTotalWeeks = totalSemesterWeeks - settings.midpointWeek
-
-        let secondHalfStatus = 'not_applicable'
-        if (secondHalfApplies) {
-          secondHalfStatus = 'pending'
-          if (pastMidpoint) {
-            if (secondHalfHours >= secondHalfTarget) secondHalfStatus = 'met'
-            else if (secondHalfWeeksElapsed >= secondHalfTotalWeeks) secondHalfStatus = 'overdue'
-            else if (secondHalfWeeksElapsed >= secondHalfTotalWeeks - 2) secondHalfStatus = 'at_risk'
-            else secondHalfStatus = 'on_track'
-          }
-        }
-
-        // For second-half-only students who haven't met their requirement, check timing
-        if (!midpointApplies && secondHalfApplies && !isComplete) {
-          if (secondHalfStatus === 'overdue') overallStatus = 'behind'
-          else if (secondHalfStatus === 'at_risk') overallStatus = 'at_risk'
-        }
+        // Standing: hours credited to the half they were worked in, 1st-half
+        // extras carried forward, Complete only when every applicable half is
+        // met. A student with no qualifying class gets 'no_requirement' with
+        // both halves N/A. See src/lib/volunteerStanding.js.
+        const worked = bucketHoursByHalf(approvedRowsByEmail[s.email], settings.secondHalfStart)
+        const standing = computeVolunteerStanding({
+          firstHalfWorked: worked.first,
+          secondHalfWorked: worked.second,
+          pendingHours: pendingReqByEmail[s.email] || 0,
+          hasRequirement: reqs.hasRequirement,
+          coversFirst: reqs.coversFirst,
+          coversSecond: reqs.coversSecond,
+          hoursPerHalf: settings.midpointHours,
+          secondHalfStart: settings.secondHalfStart,
+          semesterEnd: semEnd,
+        })
 
         return {
           userId: s.user_id,
@@ -787,21 +672,7 @@ export function useVolunteerOverview() {
           lastName: s.last_name,
           role: s.role,
           name: `${s.first_name || ''} ${s.last_name || ''}`.trim(),
-          approvedHours,
-          pendingHours,
-          remaining,
-          progress,
-          isComplete,
-          totalRequired,
-          midpointApplies,
-          midpointMet,
-          midpointStatus,
-          overallStatus,
-          secondHalfApplies,
-          secondHalfHours,
-          secondHalfProgress,
-          secondHalfStatus,
-          hasRequirement: reqs.hasRequirement,
+          ...standing,
         }
       })
 

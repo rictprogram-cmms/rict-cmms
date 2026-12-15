@@ -21,12 +21,23 @@
 //      count toward the next term before its classes are set Active
 //   4. Current calendar year
 //
+// Second-half date (2026-12-14):
+//   secondHalfStart — the first day that counts as the 2nd half. Hours worked
+//   before it are 1st-half hours; on/after it, 2nd-half hours (see
+//   volunteerStanding.js). It comes from the term calendar (Settings → Terms,
+//   "Second 8 weeks start") for the term that covers the class window; a term
+//   with no split typed in uses the calendar's own default (Monday of week 9).
+//   Only when no term covers the window does it fall back to the old
+//   semester start + volunteer_midpoint_week weeks.
+//
 // Date strings are YYYY-MM-DD. Use `+ 'T00:00:00'` before new Date() to force
 // local parsing (bare dates parse as UTC and shift a day in US timezones).
 // ═══════════════════════════════════════════════════════════════════════════════
 
 import { supabase } from '@/lib/supabase'
 import { mustData } from '@/lib/supabaseData'
+import { defaultHalfSplit } from '@/lib/academicTerms'
+import { fallbackSecondHalfStart } from '@/lib/volunteerStanding'
 
 function localDateStr(d) {
   const p = n => String(n).padStart(2, '0')
@@ -49,6 +60,30 @@ function windowFromClasses(rows) {
   }
 }
 
+const d10 = v => String(v || '').substring(0, 10)
+
+/**
+ * The term-calendar row that covers the class window: the term
+ * sharing the most days with [semesterStart, semesterEnd]. Null if none.
+ */
+function termCovering(terms, semesterStart, semesterEnd) {
+  let best = null
+  let bestDays = 0
+  ;(terms || []).forEach(t => {
+    const b = d10(t.begin_date)
+    let e = d10(t.end_date)
+    const fe = d10(t.finals_end)
+    if (fe && fe > e) e = fe
+    if (!b || !e) return
+    const from = b > semesterStart ? b : semesterStart
+    const to = e < semesterEnd ? e : semesterEnd
+    if (from > to) return
+    const days = Math.round((new Date(to + 'T00:00:00') - new Date(from + 'T00:00:00')) / 86400000) + 1
+    if (days > bestDays) { best = t; bestDays = days }
+  })
+  return best
+}
+
 /**
  * @returns {Promise<{
  *   semesterStart: string, semesterEnd: string,
@@ -56,6 +91,9 @@ function windowFromClasses(rows) {
  *   currentSemester: string,
  *   priorTermEnd: string|null,   // last end_date before semesterStart (null if none)
  *   includesBreak: boolean,      // countStart < semesterStart
+ *   secondHalfStart: string,     // first day of the 2nd half ('' only if nothing could be resolved)
+ *   splitSource: 'term'|'weeks', // term calendar, or the legacy week-count fallback
+ *   termName: string,            // term-calendar name the split came from ('' on fallback)
  *   source: 'settings'|'active'|'upcoming'|'year',
  * }>}
  */
@@ -66,15 +104,17 @@ export async function resolveVolunteerWindow() {
   let semesterEnd = ''
   let currentSemester = ''
   let source = 'year'
+  let midpointWeek = 8
 
   // 1. Explicit settings (legacy, mostly retired) ─────────────────────────
   try {
     const rows = mustData(await supabase
       .from('settings')
       .select('setting_key, setting_value')
-      .in('setting_key', ['volunteer_semester_start', 'volunteer_semester_end', 'volunteer_current_semester']), 'settings.select')
+      .in('setting_key', ['volunteer_semester_start', 'volunteer_semester_end', 'volunteer_current_semester', 'volunteer_midpoint_week']), 'settings.select')
     const map = {}
     ;(rows || []).forEach(r => { map[r.setting_key] = r.setting_value })
+    midpointWeek = parseInt(map.volunteer_midpoint_week) || 8
     const s = map.volunteer_semester_start || ''
     const e = map.volunteer_semester_end || ''
     const stale = e && new Date(e + 'T23:59:59') < today
@@ -159,12 +199,33 @@ export async function resolveVolunteerWindow() {
   const countStart = priorTermEnd ? addDays(priorTermEnd, 1) : semesterStart
   const countEnd = semesterEnd
 
+  // 6. Second-half start → term calendar first, week count as a fallback ──
+  let secondHalfStart = ''
+  let splitSource = 'weeks'
+  let termName = ''
+  try {
+    const terms = mustData(await supabase
+      .from('academic_terms')
+      .select('term_id, name, begin_date, end_date, finals_end, second_half_start'), 'academic_terms.select')
+    const term = termCovering(terms, semesterStart, semesterEnd)
+    if (term) {
+      const split = d10(term.second_half_start) || defaultHalfSplit(d10(term.begin_date)).second_half_start
+      if (split) { secondHalfStart = split; splitSource = 'term'; termName = term.name || '' }
+    }
+  } catch (err) {
+    console.warn('[volunteerWindow] term calendar fetch failed, using week count:', err?.message || err)
+  }
+  if (!secondHalfStart) secondHalfStart = fallbackSecondHalfStart(semesterStart, midpointWeek)
+
   return {
     semesterStart, semesterEnd,
     countStart, countEnd,
     currentSemester,
     priorTermEnd,
     includesBreak: countStart < semesterStart,
+    secondHalfStart,
+    splitSource,
+    termName,
     source,
   }
 }

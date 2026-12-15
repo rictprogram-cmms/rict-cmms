@@ -43,6 +43,8 @@ import { fetchMakeupOverlay } from '@/hooks/useMakeupHours'
 import { fetchClosureOverlay } from '@/lib/closureProration'
 import { computeStudentScoresForWindows } from '@/hooks/useWOCRatio'
 import { resolveVolunteerWindow } from '@/lib/volunteerWindow'
+import { classPeriod, fallbackSecondHalfStart } from '@/lib/volunteerStanding'
+import { defaultHalfSplit } from '@/lib/academicTerms'
 import {
   buildReport, volunteerStanding, classInTerm, enrolledIn, mondaysBetween, toDateKey, dateOnly, lower, fakeUtcDateKey,
   DEFAULT_GRACE_MINUTES, DEFAULT_LATE_CANCEL_HOURS, DEFAULT_TREND_WEEKS,
@@ -92,18 +94,6 @@ function mondayOf(dateStr) {
   return toDateKey(d)
 }
 
-/** 'first' | 'second' | 'full' — mirrors getClassPeriod() in useVolunteerHours.js. */
-function classPeriod(cls, semesterStart, midpointWeek) {
-  if (!cls.start_date || !cls.end_date || !semesterStart || !midpointWeek) return 'full'
-  const mid = new Date(dateOnly(semesterStart) + 'T00:00:00')
-  mid.setDate(mid.getDate() + midpointWeek * 7)
-  const s = new Date(dateOnly(cls.start_date) + 'T00:00:00')
-  const e = new Date(dateOnly(cls.end_date) + 'T00:00:00')
-  if (e < mid) return 'first'
-  if (s >= mid) return 'second'
-  return 'full'
-}
-
 function termRange(term) {
   const begin = dateOnly(term?.begin_date)
   let end = dateOnly(term?.end_date)
@@ -151,16 +141,23 @@ export async function loadShared(term) {
   // Volunteer window: the shared resolver for the current term (it reaches
   // back over the preceding break), the term's own dates otherwise.
   const isCurrent = begin <= today && today <= end
-  let volunteerWindow = { countStart: begin, countEnd: end, semesterStart: begin }
+  let volunteerWindow = { countStart: begin, countEnd: end, semesterStart: begin, secondHalfStart: '' }
   if (isCurrent) {
     try {
       const w = await resolveVolunteerWindow()
-      volunteerWindow = { countStart: w.countStart || begin, countEnd: w.countEnd || end, semesterStart: w.semesterStart || begin }
+      volunteerWindow = { countStart: w.countStart || begin, countEnd: w.countEnd || end, semesterStart: w.semesterStart || begin, secondHalfStart: w.secondHalfStart || '' }
     } catch (e) { console.warn('AccountabilityReport: volunteer window fallback:', e?.message || e) }
   }
+  // First day of the 2nd half — hours worked before it are 1st-half hours.
+  // The selected term's own calendar date wins; then the shared resolver
+  // (current term); then the calendar's default split; then the week count.
+  volunteerWindow.secondHalfStart = dateOnly(term?.second_half_start)
+    || volunteerWindow.secondHalfStart
+    || defaultHalfSplit(begin).second_half_start
+    || fallbackSecondHalfStart(volunteerWindow.semesterStart, settings.volunteer.midpointWeek)
   const qualifyingClasses = termClasses
     .filter(c => c.requires_volunteer_hours === true || c.requires_volunteer_hours === 'true' || c.requires_volunteer_hours === 'Yes')
-    .map(c => ({ ...c, period: classPeriod(c, volunteerWindow.semesterStart, settings.volunteer.midpointWeek) }))
+    .map(c => ({ ...c, period: classPeriod(c, volunteerWindow.secondHalfStart) }))
   const currentWeek = weekNumberOf(volunteerWindow.semesterStart, today <= end ? today : end)
 
   const mondays = mondaysBetween(begin, end)
@@ -303,13 +300,14 @@ export async function loadStudentReport(student, term, shared, opts = {}) {
   const myLoggedWoIds = new Set(myLogs.filter(isMine).map(l => l.wo_id))
 
   // ── Volunteer standing ────────────────────────────────────────────────────
-  const approvedHours = volTc.filter(isMine).filter(r => r.approval_status === 'Approved').reduce((s, r) => s + (parseFloat(r.total_hours) || 0), 0)
+  const approvedRows = volTc.filter(isMine).filter(r => r.approval_status === 'Approved')
   const pendingHours = volReq.filter(isMine).filter(r => r.entry_type !== 'Edit').reduce((s, r) => s + (parseFloat(r.total_hours) || 0), 0)
   const studentCourseIds = enrolledClasses.map(c => c.course_id).filter(Boolean)
   const isTcOnly = student.time_clock_only === 'Yes' || student.time_clock_only === true
   const volunteer = isTcOnly ? null : volunteerStanding({
-    approvedHours, pendingHours, studentCourseIds, qualifyingClasses: shared.qualifyingClasses,
-    settings: { ...shared.settings.volunteer, semesterStart: shared.volunteerWindow.semesterStart }, currentWeek: shared.currentWeek,
+    approvedRows, pendingHours, studentCourseIds, qualifyingClasses: shared.qualifyingClasses,
+    settings: shared.settings.volunteer,
+    secondHalfStart: shared.volunteerWindow.secondHalfStart, semesterEnd: shared.volunteerWindow.countEnd, today,
   })
 
   // ── Trim the all-history reads to THIS term ───────────────────────────────
