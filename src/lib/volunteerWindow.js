@@ -62,19 +62,42 @@ function windowFromClasses(rows) {
 
 const d10 = v => String(v || '').substring(0, 10)
 
+/** Last day of a term-calendar row: end_date, or finals_end when that is later. */
+function termLastDay(t) {
+  const e = d10(t?.end_date)
+  const fe = d10(t?.finals_end)
+  return fe && fe > e ? fe : e
+}
+
 /**
- * The term-calendar row that covers the class window: the term
- * sharing the most days with [semesterStart, semesterEnd]. Null if none.
+ * The term-calendar row for the semester being counted. Null if none.
+ *
+ * The class window alone cannot pick it: once next term's classes are set
+ * Active, the window runs from this term's first class to NEXT term's last
+ * one, and "most days in common" lands on the wrong term (Dec 2026 picked
+ * Spring 2027 and put the 2nd half in March). So, in order:
+ *   1. the term whose dates contain today (and touch the class window)
+ *   2. the term named like the current semester ("Fall 2026")
+ *   3. the term sharing the most days with the class window
  */
-function termCovering(terms, semesterStart, semesterEnd) {
+function termCovering(terms, semesterStart, semesterEnd, todayStr, currentSemester) {
+  const list = (terms || []).filter(t => d10(t.begin_date) && termLastDay(t))
+  const touches = t => d10(t.begin_date) <= semesterEnd && termLastDay(t) >= semesterStart
+
+  const now = list.find(t => d10(t.begin_date) <= todayStr && todayStr <= termLastDay(t) && touches(t))
+  if (now) return now
+
+  const want = String(currentSemester || '').trim().toLowerCase()
+  if (want) {
+    const named = list.find(t => String(t.name || '').trim().toLowerCase() === want && touches(t))
+    if (named) return named
+  }
+
   let best = null
   let bestDays = 0
-  ;(terms || []).forEach(t => {
+  list.forEach(t => {
     const b = d10(t.begin_date)
-    let e = d10(t.end_date)
-    const fe = d10(t.finals_end)
-    if (fe && fe > e) e = fe
-    if (!b || !e) return
+    const e = termLastDay(t)
     const from = b > semesterStart ? b : semesterStart
     const to = e < semesterEnd ? e : semesterEnd
     if (from > to) return
@@ -94,6 +117,7 @@ function termCovering(terms, semesterStart, semesterEnd) {
  *   secondHalfStart: string,     // first day of the 2nd half ('' only if nothing could be resolved)
  *   splitSource: 'term'|'weeks', // term calendar, or the legacy week-count fallback
  *   termName: string,            // term-calendar name the split came from ('' on fallback)
+ *   termEnd: string,             // that term's last day — the 2nd-half deadline ('' on fallback)
  *   source: 'settings'|'active'|'upcoming'|'year',
  * }>}
  */
@@ -203,14 +227,15 @@ export async function resolveVolunteerWindow() {
   let secondHalfStart = ''
   let splitSource = 'weeks'
   let termName = ''
+  let termEnd = ''
   try {
     const terms = mustData(await supabase
       .from('academic_terms')
       .select('term_id, name, begin_date, end_date, finals_end, second_half_start'), 'academic_terms.select')
-    const term = termCovering(terms, semesterStart, semesterEnd)
+    const term = termCovering(terms, semesterStart, semesterEnd, todayStr, currentSemester)
     if (term) {
       const split = d10(term.second_half_start) || defaultHalfSplit(d10(term.begin_date)).second_half_start
-      if (split) { secondHalfStart = split; splitSource = 'term'; termName = term.name || '' }
+      if (split) { secondHalfStart = split; splitSource = 'term'; termName = term.name || ''; termEnd = termLastDay(term) }
     }
   } catch (err) {
     console.warn('[volunteerWindow] term calendar fetch failed, using week count:', err?.message || err)
@@ -226,6 +251,7 @@ export async function resolveVolunteerWindow() {
     secondHalfStart,
     splitSource,
     termName,
+    termEnd,
     source,
   }
 }

@@ -307,7 +307,7 @@ export async function loadStudentReport(student, term, shared, opts = {}) {
   const volunteer = isTcOnly ? null : volunteerStanding({
     approvedRows, pendingHours, studentCourseIds, qualifyingClasses: shared.qualifyingClasses,
     settings: shared.settings.volunteer,
-    secondHalfStart: shared.volunteerWindow.secondHalfStart, semesterEnd: shared.volunteerWindow.countEnd, today,
+    secondHalfStart: shared.volunteerWindow.secondHalfStart, semesterEnd: end, today,
   })
 
   // ── Trim the all-history reads to THIS term ───────────────────────────────

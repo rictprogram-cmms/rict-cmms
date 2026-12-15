@@ -151,6 +151,7 @@ export function useVolunteerSettings() {
     secondHalfStart: '',   // first day of the 2nd half (term calendar)
     splitSource: 'weeks',  // 'term' | 'weeks'
     termName: '',
+    termEnd: '',           // last day of that term — the 2nd-half deadline
   })
   const [loading, setLoading] = useState(true)
 
@@ -191,6 +192,7 @@ export function useVolunteerSettings() {
         secondHalfStart: win.secondHalfStart || fallbackSecondHalfStart(win.semesterStart, midpointWeek),
         splitSource: win.splitSource || 'weeks',
         termName: win.termName || '',
+        termEnd: win.termEnd || '',
         currentSemester: win.currentSemester,
         semesterStart: win.semesterStart,
         semesterEnd: win.semesterEnd,
@@ -341,7 +343,9 @@ export function useVolunteerData() {
       coversSecond: reqs.coversSecond,
       hoursPerHalf: settings.midpointHours,
       secondHalfStart: settings.secondHalfStart,
-      semesterEnd: settings.countEnd || settings.semesterEnd,
+      // The term's own last day when known: once next term's classes are
+      // Active, countEnd reaches into next term.
+      semesterEnd: settings.termEnd || settings.countEnd || settings.semesterEnd,
     })
 
     const currentWeek = getWeekNumber(settings.semesterStart)
@@ -662,7 +666,9 @@ export function useVolunteerOverview() {
           coversSecond: reqs.coversSecond,
           hoursPerHalf: settings.midpointHours,
           secondHalfStart: settings.secondHalfStart,
-          semesterEnd: semEnd,
+          // The term's own last day when known (countEnd can reach into
+          // next term once its classes are Active).
+          semesterEnd: settings.termEnd || semEnd,
         })
 
         return {
