@@ -445,7 +445,12 @@ function GradeRelevantScores() {
         //    appears here, on the Volunteer Hours page, and in the GB Items report.
         let volSemStart, volSemEnd;
         try {
-          const win = await resolveVolunteerWindow();
+          // asOf: the latest day any of these classes is graded through
+          // (never later than today). The window follows the term calendar
+          // and resets when a term ends, so once Fall is over its grade card
+          // keeps reading Fall's hours instead of flipping to Spring's.
+          const asOf = classWindows.map(w => w.endDate).filter(Boolean).sort().pop();
+          const win = await resolveVolunteerWindow({ asOf });
           volSemStart = win.countStart;
           volSemEnd = win.countEnd;
         } catch (semErr) {

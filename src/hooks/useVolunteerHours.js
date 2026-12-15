@@ -113,22 +113,45 @@ async function generateTerRequestId() {
 /**
  * Fetch active classes that have requires_volunteer_hours = true,
  * and annotate each with its period ('first', 'second', 'full').
+ *
+ * Only classes that belong to the term being counted (the term calendar's
+ * window, see volunteerWindow.js) qualify:
+ *   • a class that ended before the term began is last term's — skipped, so
+ *     a still-Active Fall class cannot set a Spring requirement;
+ *   • a class that starts after the term ends is next term's — skipped;
+ *   • during the term, a class counts once it has started (unchanged);
+ *   • before the term begins (the page is already counting break hours
+ *     toward it), the term's classes count even though none has started, so
+ *     students see what they owe.
  */
-async function fetchQualifyingClasses(secondHalfStart) {
-  const todayStr = new Date().toISOString().substring(0, 10)
-  const { data, error } = await supabase
+async function fetchQualifyingClasses(secondHalfStart, semesterStart, semesterEnd, { anyStatus = false } = {}) {
+  const d = new Date()
+  const todayStr = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+  // anyStatus: a term picked from the dropdown may be over, and its classes
+  // are no longer Active — the term's dates alone decide which classes count.
+  let query = supabase
     .from('classes')
-    .select('class_id, course_id, course_name, start_date, end_date, requires_volunteer_hours')
-    .eq('status', 'Active')
+    .select('class_id, course_id, course_name, start_date, end_date, requires_volunteer_hours, status')
     .eq('requires_volunteer_hours', true)
-    .or(`start_date.is.null,start_date.lte.${todayStr}`)
+  if (!anyStatus) query = query.eq('status', 'Active')
+  const { data, error } = await query
 
   if (error) {
     console.warn('Failed to fetch qualifying classes:', error)
     return []
   }
 
-  return (data || []).map(cls => ({
+  const beforeTerm = !!semesterStart && todayStr < semesterStart
+  const inTerm = (data || []).filter(cls => {
+    const start = String(cls.start_date || '').substring(0, 10)
+    const end = String(cls.end_date || '').substring(0, 10)
+    if (semesterStart && end && end < semesterStart) return false
+    if (semesterEnd && start && start > semesterEnd) return false
+    if (!anyStatus && !beforeTerm && start && start > todayStr) return false
+    return true
+  })
+
+  return inTerm.map(cls => ({
     ...cls,
     period: classPeriod(cls, secondHalfStart),
   }))
@@ -137,7 +160,11 @@ async function fetchQualifyingClasses(secondHalfStart) {
 
 // ─── Volunteer Settings ──────────────────────────────────────────────────────
 
-export function useVolunteerSettings() {
+/**
+ * @param {string} [termId]  term-calendar id to look at (the instructor term
+ *                           dropdown). Blank = the semester being counted today.
+ */
+export function useVolunteerSettings(termId = '') {
   const [settings, setSettings] = useState({
     totalHoursRequired: 10,
     midpointHours: 5,
@@ -152,6 +179,7 @@ export function useVolunteerSettings() {
     splitSource: 'weeks',  // 'term' | 'weeks'
     termName: '',
     termEnd: '',           // last day of that term — the 2nd-half deadline
+    termId: '',            // term-calendar id these settings describe
   })
   const [loading, setLoading] = useState(true)
 
@@ -181,7 +209,7 @@ export function useVolunteerSettings() {
       //    card, and the GB Items report all agree. countStart reaches back
       //    to the day after the previous term ended, so summer hours roll
       //    into Fall and winter-break hours roll into Spring.
-      const win = await resolveVolunteerWindow()
+      const win = await resolveVolunteerWindow(termId ? { termId } : {})
       const midpointWeek = parseInt(map.volunteer_midpoint_week) || 8
 
       setSettings({
@@ -193,6 +221,7 @@ export function useVolunteerSettings() {
         splitSource: win.splitSource || 'weeks',
         termName: win.termName || '',
         termEnd: win.termEnd || '',
+        termId: win.termId || '',
         currentSemester: win.currentSemester,
         semesterStart: win.semesterStart,
         semesterEnd: win.semesterEnd,
@@ -205,7 +234,7 @@ export function useVolunteerSettings() {
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [termId])
 
   useEffect(() => { fetchSettings() }, [fetchSettings])
 
@@ -254,7 +283,7 @@ export function useVolunteerData() {
       const semEnd = settings.countEnd || settings.semesterEnd || toDateStr(new Date())
 
       // 0. Fetch qualifying classes (requires_volunteer_hours = true)
-      const qClasses = await fetchQualifyingClasses(settings.secondHalfStart)
+      const qClasses = await fetchQualifyingClasses(settings.secondHalfStart, settings.semesterStart, settings.semesterEnd)
       setQualifyingClasses(qClasses)
 
       // 1. All completed volunteer + club activity time_clock entries (approval_status = 'Approved').
@@ -577,17 +606,34 @@ export function useVolunteerData() {
 
 // ─── Instructor Volunteer Overview ───────────────────────────────────────────
 
-export function useVolunteerOverview() {
+/**
+ * @param {string} [termId]  term-calendar id picked in the term dropdown.
+ *   Blank = the semester being counted today (unchanged behaviour: Active
+ *   students, Active classes, enrollment from profiles.classes).
+ *   A picked term is read as history: its classes count whatever their
+ *   status, enrollment comes from class_enrollments (profiles.classes only
+ *   knows the current term), and archived students who were enrolled in one
+ *   of its volunteer-hours classes are listed too.
+ */
+export function useVolunteerOverview(termId = '') {
   const { profile } = useAuth()
-  const { settings, loading: settingsLoading } = useVolunteerSettings()
+  const { settings, loading: settingsLoading } = useVolunteerSettings(termId)
   const isInstructor = profile?.role === 'Instructor' || profile?.role === 'Super Admin'
 
   const [students, setStudents] = useState([])
   const [loading, setLoading] = useState(true)
+  // refreshing = a reload while a table is already on screen (term change,
+  // realtime). The page keeps the table (and keyboard focus) and announces it,
+  // instead of swapping the whole view for a spinner.
+  const [refreshing, setRefreshing] = useState(false)
+  const hasLoadedRef = useRef(false)
+  const requestRef = useRef(0)
 
   const fetchOverview = useCallback(async () => {
     if (!isInstructor) { setLoading(false); return }
-    setLoading(true)
+    const requestId = ++requestRef.current
+    if (hasLoadedRef.current) setRefreshing(true)
+    else setLoading(true)
     try {
       // Hours-counting window (includes the preceding break) — see volunteerWindow.js
       const semStart = settings.countStart || settings.semesterStart || `${new Date().getFullYear()}-01-01`
@@ -603,12 +649,49 @@ export function useVolunteerOverview() {
 
       if (profErr) throw profErr
 
-      const allStudents = (profilesData || []).filter(s =>
+      let allStudents = (profilesData || []).filter(s =>
         !s.time_clock_only || s.time_clock_only === '' || s.time_clock_only === 'No'
       )
 
       // 1b. Fetch qualifying classes (requires_volunteer_hours = true)
-      const qClasses = await fetchQualifyingClasses(settings.secondHalfStart)
+      const qClasses = await fetchQualifyingClasses(
+        settings.secondHalfStart, settings.semesterStart, settings.semesterEnd, { anyStatus: !!termId })
+
+      // 1c. Picked term: who was enrolled in which of its classes comes from
+      //     class_enrollments (kept as history), and archived students who
+      //     were enrolled are added to the list.
+      let enrolledCourseIdsByEmail = null
+      if (termId) {
+        enrolledCourseIdsByEmail = {}
+        const classIds = qClasses.map(c => c.class_id).filter(Boolean)
+        if (classIds.length > 0) {
+          const courseByClass = {}
+          qClasses.forEach(c => { courseByClass[c.class_id] = c.course_id })
+          const enrRows = mustData(await supabase
+            .from('class_enrollments')
+            .select('class_id, student_email')
+            .in('class_id', classIds), 'class_enrollments.select') || []
+          enrRows.forEach(r => {
+            const key = (r.student_email || '').toLowerCase().trim()
+            if (!key || !courseByClass[r.class_id]) return
+            if (!enrolledCourseIdsByEmail[key]) enrolledCourseIdsByEmail[key] = []
+            enrolledCourseIdsByEmail[key].push(courseByClass[r.class_id])
+          })
+
+          const listed = new Set(allStudents.map(s => (s.email || '').toLowerCase().trim()))
+          const missing = Object.keys(enrolledCourseIdsByEmail).filter(e => !listed.has(e))
+          if (missing.length > 0) {
+            const everyone = mustData(await supabase
+              .from('profiles')
+              .select('user_id, email, first_name, last_name, role, status, time_clock_only, classes')
+              .in('role', ['Student', 'Work Study'])
+              .neq('status', 'Active'), 'profiles.select') || []
+            const extra = everyone.filter(p => missing.includes((p.email || '').toLowerCase().trim()))
+            allStudents = [...allStudents, ...extra]
+              .sort((a, b) => (a.last_name || '').localeCompare(b.last_name || ''))
+          }
+        }
+      }
 
       // 2. Fetch ALL volunteer + club activity time_clock entries for the semester.
       // Club Activity total_hours is already credited (0.25x actual), so summing both entry_types is correct.
@@ -648,8 +731,11 @@ export function useVolunteerOverview() {
       })
 
       const studentSummaries = allStudents.map(s => {
-        // Parse this student's enrolled course IDs
-        const studentCourseIds = (s.classes || '').split(',').map(c => c.trim()).filter(Boolean)
+        // This student's enrolled course IDs: profiles.classes for the
+        // current semester, class_enrollments for a picked term.
+        const studentCourseIds = enrolledCourseIdsByEmail
+          ? (enrolledCourseIdsByEmail[(s.email || '').toLowerCase().trim()] || [])
+          : (s.classes || '').split(',').map(c => c.trim()).filter(Boolean)
         const reqs = studentRequirement(studentCourseIds, qClasses)
 
         // Standing: hours credited to the half they were worked in, 1st-half
@@ -678,17 +764,24 @@ export function useVolunteerOverview() {
           lastName: s.last_name,
           role: s.role,
           name: `${s.first_name || ''} ${s.last_name || ''}`.trim(),
+          archived: !!s.status && s.status !== 'Active',
           ...standing,
         }
       })
 
+      // A newer request (the term was changed again) wins.
+      if (requestId !== requestRef.current) return
       setStudents(studentSummaries)
+      hasLoadedRef.current = true
     } catch (err) {
       console.error('Volunteer overview fetch error:', err)
     } finally {
-      setLoading(false)
+      if (requestId === requestRef.current) {
+        setLoading(false)
+        setRefreshing(false)
+      }
     }
-  }, [isInstructor, settings])
+  }, [isInstructor, settings, termId])
 
   useEffect(() => {
     if (!settingsLoading) fetchOverview()
@@ -721,6 +814,8 @@ export function useVolunteerOverview() {
     summary,
     settings,
     loading: loading || settingsLoading,
+    // settings.termId lags a term change by one fetch — still "refreshing" then.
+    refreshing: refreshing || (!!termId && settings.termId !== termId),
     isInstructor,
     refresh: fetchOverview,
   }
@@ -729,9 +824,11 @@ export function useVolunteerOverview() {
 
 // ─── Instructor: View individual student detail ──────────────────────────────
 
-export function useStudentVolunteerDetail(studentEmail) {
+export function useStudentVolunteerDetail(studentEmail, termId = '') {
   const { profile } = useAuth()
-  const { settings } = useVolunteerSettings()
+  // termId: the term picked in the instructor dropdown, so the entries listed
+  // are the same ones the row's totals were built from.
+  const { settings } = useVolunteerSettings(termId)
   const [entries, setEntries] = useState([])          // time_clock volunteer records
   const [pendingEntries, setPendingEntries] = useState([]) // time_entry_requests (non-Edit)
   const [pendingEdits, setPendingEdits] = useState([]) // time_entry_requests (Edit type)

@@ -501,7 +501,21 @@ export default function TimeCardsPage() {
       let volSemStart = null
       let volSemEnd = null
       try {
-        const win = await resolveVolunteerWindow()
+        // asOf: the middle of this report's date range (never later than
+        // today), so the hours come from the term the report is FOR. The
+        // window now follows the term calendar and resets when a term ends —
+        // without this, a Fall report run after the term ended would read
+        // Spring's hours.
+        let asOf
+        try {
+          const a = new Date(startDate + 'T00:00:00').getTime()
+          const b = new Date(endDate + 'T00:00:00').getTime()
+          if (!Number.isNaN(a) && !Number.isNaN(b)) {
+            const mid = new Date(a + (b - a) / 2)
+            asOf = `${mid.getFullYear()}-${String(mid.getMonth() + 1).padStart(2, '0')}-${String(mid.getDate()).padStart(2, '0')}`
+          }
+        } catch { /* fall back to today */ }
+        const win = await resolveVolunteerWindow({ asOf })
         volSemStart = win.countStart
         volSemEnd = win.countEnd
       } catch (semErr) {

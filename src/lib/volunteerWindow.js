@@ -7,28 +7,46 @@
 // all three show the same number.
 //
 // Two windows come back:
-//   semesterStart / semesterEnd — the real class window. Drives week numbers,
-//                                 midpoint checks, and first/second-half logic.
+//   semesterStart / semesterEnd — the term itself. Drives week numbers and
+//                                 first/second-half logic.
 //   countStart / countEnd       — the HOURS-COUNTING window. Starts the day
-//                                 after the previous term's last class ended,
-//                                 so hours earned over summer roll into Fall
-//                                 and winter-break hours roll into Spring.
+//                                 after the previous term's last day, so hours
+//                                 earned over summer roll into Fall and
+//                                 winter-break hours roll into Spring, and
+//                                 ends on this term's last day — hours reset
+//                                 every semester.
 //
-// Resolution order for the class window:
+// THE TERM CALENDAR DECIDES (2026-12-14). Settings → Terms is the source:
+//   • the term whose dates contain today is the semester being counted;
+//   • between terms, it is the next term to begin (break hours count ahead);
+//   • the term's last day is "Term ends", or "Finals end" when that is later;
+//   • the count starts the day after the previous term's last day.
+// Class statuses no longer matter. (Before, the window was earliest → latest
+// ACTIVE class, so once next term's classes were set Active, Fall and Spring
+// became one August-to-May window and hours did not reset.)
+//
+// Only when the term calendar has no usable term does it fall back to the old
+// order:
 //   1. Explicit settings volunteer_semester_start/_end (if present and not stale)
 //   2. Active classes: earliest start_date → latest end_date
-//   3. Upcoming classes (start_date > today): so hours logged during a break
-//      count toward the next term before its classes are set Active
+//   3. Upcoming classes (start_date > today)
 //   4. Current calendar year
 //
-// Second-half date (2026-12-14):
+// asOf: callers that grade a particular class (GB Items report, Dashboard
+// grade card) pass a date inside that class's term, so a Fall grade still
+// reads Fall's hours when it is looked at after the term has ended.
+//
+// termId: the Volunteer Hours page's term dropdown passes a term-calendar id
+// to look at another semester (e.g. Fall's final standing after the reset).
+// The same rules apply to that term: its own dates, its own split, and a
+// count that starts the day after the term before it.
+//
+// Second-half date:
 //   secondHalfStart — the first day that counts as the 2nd half. Hours worked
 //   before it are 1st-half hours; on/after it, 2nd-half hours (see
-//   volunteerStanding.js). It comes from the term calendar (Settings → Terms,
-//   "Second 8 weeks start") for the term that covers the class window; a term
+//   volunteerStanding.js). It is the term's "Second 8 weeks start"; a term
 //   with no split typed in uses the calendar's own default (Monday of week 9).
-//   Only when no term covers the window does it fall back to the old
-//   semester start + volunteer_midpoint_week weeks.
+//   On the no-term fallback it is semester start + volunteer_midpoint_week weeks.
 //
 // Date strings are YYYY-MM-DD. Use `+ 'T00:00:00'` before new Date() to force
 // local parsing (bare dates parse as UTC and shift a day in US timezones).
@@ -70,7 +88,22 @@ function termLastDay(t) {
 }
 
 /**
- * The term-calendar row for the semester being counted. Null if none.
+ * The term the calendar says is being counted on `dayStr`: the term whose
+ * dates contain that day; between terms, the next one to begin. Null when the
+ * calendar has neither (no terms, or every term is in the past).
+ */
+export function termForDay(terms, dayStr) {
+  const list = (terms || [])
+    .filter(t => d10(t.begin_date) && termLastDay(t))
+    .sort((a, b) => d10(a.begin_date).localeCompare(d10(b.begin_date)))
+  return list.find(t => d10(t.begin_date) <= dayStr && dayStr <= termLastDay(t))
+    || list.find(t => d10(t.begin_date) > dayStr)
+    || null
+}
+
+/**
+ * Fallback only (no calendar term for today): the term-calendar row that best
+ * matches a class-derived window. Null if none.
  *
  * The class window alone cannot pick it: once next term's classes are set
  * Active, the window runs from this term's first class to NEXT term's last
@@ -118,19 +151,48 @@ function termCovering(terms, semesterStart, semesterEnd, todayStr, currentSemest
  *   splitSource: 'term'|'weeks', // term calendar, or the legacy week-count fallback
  *   termName: string,            // term-calendar name the split came from ('' on fallback)
  *   termEnd: string,             // that term's last day — the 2nd-half deadline ('' on fallback)
- *   source: 'settings'|'active'|'upcoming'|'year',
+ *   source: 'term'|'settings'|'active'|'upcoming'|'year',
  * }>}
+ *
+ * @param {Object} [opts]
+ * @param {string} [opts.asOf]   YYYY-MM-DD — resolve the term for this day
+ *                               instead of today (never later than today).
+ * @param {string} [opts.termId] term-calendar id — resolve THIS term (the
+ *                               Volunteer Hours term dropdown). Wins over asOf.
+ *
+ * Also returned: termId (the calendar term used, '' on the class fallback).
  */
-export async function resolveVolunteerWindow() {
+export async function resolveVolunteerWindow(opts = {}) {
   const today = new Date()
   const todayStr = localDateStr(today)
+  const asOf = d10(opts.asOf)
+  const dayStr = asOf && asOf < todayStr ? asOf : todayStr
   let semesterStart = ''
   let semesterEnd = ''
   let currentSemester = ''
   let source = 'year'
   let midpointWeek = 8
 
-  // 1. Explicit settings (legacy, mostly retired) ─────────────────────────
+  // 0. Term calendar — the source of truth ────────────────────────────────
+  let terms = []
+  let term = null
+  try {
+    terms = mustData(await supabase
+      .from('academic_terms')
+      .select('term_id, name, begin_date, end_date, finals_end, second_half_start'), 'academic_terms.select') || []
+    const usable = terms.filter(t => d10(t.begin_date) && termLastDay(t))
+    term = (opts.termId && usable.find(t => t.term_id === opts.termId)) || termForDay(terms, dayStr)
+    if (term) {
+      semesterStart = d10(term.begin_date)
+      semesterEnd = termLastDay(term)
+      currentSemester = term.name || ''
+      source = 'term'
+    }
+  } catch (err) {
+    console.warn('[volunteerWindow] term calendar fetch failed, using classes:', err?.message || err)
+  }
+
+  // 1. Explicit settings (legacy fallback; also supplies the week count) ───
   try {
     const rows = mustData(await supabase
       .from('settings')
@@ -142,7 +204,7 @@ export async function resolveVolunteerWindow() {
     const s = map.volunteer_semester_start || ''
     const e = map.volunteer_semester_end || ''
     const stale = e && new Date(e + 'T23:59:59') < today
-    if (s && e && !stale) {
+    if (!term && s && e && !stale) {
       semesterStart = s
       semesterEnd = e
       currentSemester = map.volunteer_current_semester || ''
@@ -206,9 +268,15 @@ export async function resolveVolunteerWindow() {
   if (!semesterEnd) semesterEnd = `${today.getFullYear()}-12-31`
 
   // 5. Prior term end → counting window start ─────────────────────────────
-  //    Any class record (any status) that ended before this semester began.
+  //    The previous term's last day on the calendar. When the calendar has no
+  //    earlier term: any class record (any status) that ended before this
+  //    semester began.
   let priorTermEnd = null
-  try {
+  if (term) {
+    const earlier = terms.map(termLastDay).filter(e => e && e < semesterStart).sort()
+    if (earlier.length) priorTermEnd = earlier[earlier.length - 1]
+  }
+  if (!priorTermEnd) try {
     const rows = mustData(await supabase
       .from('classes')
       .select('end_date')
@@ -223,22 +291,15 @@ export async function resolveVolunteerWindow() {
   const countStart = priorTermEnd ? addDays(priorTermEnd, 1) : semesterStart
   const countEnd = semesterEnd
 
-  // 6. Second-half start → term calendar first, week count as a fallback ──
+  // 6. Second-half start → the term's own split, week count as a fallback ─
   let secondHalfStart = ''
   let splitSource = 'weeks'
   let termName = ''
   let termEnd = ''
-  try {
-    const terms = mustData(await supabase
-      .from('academic_terms')
-      .select('term_id, name, begin_date, end_date, finals_end, second_half_start'), 'academic_terms.select')
-    const term = termCovering(terms, semesterStart, semesterEnd, todayStr, currentSemester)
-    if (term) {
-      const split = d10(term.second_half_start) || defaultHalfSplit(d10(term.begin_date)).second_half_start
-      if (split) { secondHalfStart = split; splitSource = 'term'; termName = term.name || ''; termEnd = termLastDay(term) }
-    }
-  } catch (err) {
-    console.warn('[volunteerWindow] term calendar fetch failed, using week count:', err?.message || err)
+  const splitTerm = term || termCovering(terms, semesterStart, semesterEnd, todayStr, currentSemester)
+  if (splitTerm) {
+    const split = d10(splitTerm.second_half_start) || defaultHalfSplit(d10(splitTerm.begin_date)).second_half_start
+    if (split) { secondHalfStart = split; splitSource = 'term'; termName = splitTerm.name || ''; termEnd = termLastDay(splitTerm) }
   }
   if (!secondHalfStart) secondHalfStart = fallbackSecondHalfStart(semesterStart, midpointWeek)
 
@@ -252,6 +313,7 @@ export async function resolveVolunteerWindow() {
     splitSource,
     termName,
     termEnd,
+    termId: term?.term_id || '',
     source,
   }
 }

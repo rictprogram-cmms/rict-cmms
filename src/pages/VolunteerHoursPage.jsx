@@ -26,7 +26,8 @@ import {
   Edit3, FilePenLine, Save, Trash2
 } from 'lucide-react'
 import { useAuth } from '@/contexts/AuthContext'
-import { formatWindowDate } from '@/lib/volunteerWindow'
+import { formatWindowDate, termForDay } from '@/lib/volunteerWindow'
+import { useAcademicTerms } from '@/hooks/useAcademicTerms'
 import { usePermissions } from '@/hooks/usePermissions'
 import { useVolunteerData, useVolunteerOverview, useStudentVolunteerDetail } from '@/hooks/useVolunteerHours'
 import { useDialogA11y } from '@/hooks/useDialogA11y'
@@ -1022,7 +1023,32 @@ function VolunteerEditRequestModal({ entry, saving, onSubmit, onClose }) {
 // ═══════════════════════════════════════════════════════════════════════════════
 
 function InstructorView() {
-  const { students, summary, settings, loading, refresh } = useVolunteerOverview()
+  // ── Term dropdown ──────────────────────────────────────────────────────
+  // '' = the semester being counted today (the default). Picking another
+  // term shows that semester's standing, e.g. Fall's final numbers after the
+  // hours have reset for Spring.
+  const termSelectId = useId()
+  const { terms } = useAcademicTerms()
+  const [pickedTermId, setPickedTermId] = useState('')
+  const todayStr = useMemo(() => {
+    const d = new Date()
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+  }, [])
+  const defaultTermId = useMemo(() => termForDay(terms, todayStr)?.term_id || '', [terms, todayStr])
+  const termOptions = useMemo(() => terms.filter(t => t.begin_date && t.end_date), [terms])
+  // Picking the default term again goes back to '' so the page behaves
+  // exactly as it does with no selection.
+  const overviewTermId = pickedTermId && pickedTermId !== defaultTermId ? pickedTermId : ''
+
+  const { students, summary, settings, loading, refreshing, refresh } = useVolunteerOverview(overviewTermId)
+
+  // Where the term on screen sits relative to today.
+  const termPhase = settings.semesterEnd && todayStr > settings.semesterEnd ? 'ended'
+    : settings.semesterStart && todayStr < settings.semesterStart ? 'upcoming'
+    : 'current'
+  const termPhaseText = termPhase === 'ended' ? `Ended ${formatWindowDate(settings.semesterEnd)}`
+    : termPhase === 'upcoming' ? `Starts ${formatWindowDate(settings.semesterStart)}`
+    : `Week ${summary.currentWeek}`
   const [searchTerm, setSearchTerm] = useState('')
   const [statusFilter, setStatusFilter] = useState('all')
   const [expandedStudent, setExpandedStudent] = useState(null)
@@ -1066,12 +1092,30 @@ function InstructorView() {
           </div>
           <div>
             <h1 className="text-xl font-bold text-surface-900">Volunteer Hours</h1>
-            <p className="text-sm text-surface-400">
-              {settings.currentSemester || 'Current Semester'} — Week {summary.currentWeek}
+            <p className="text-sm text-surface-600">
+              {settings.currentSemester || 'Current Semester'} — {termPhaseText}
             </p>
           </div>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
+          {termOptions.length > 0 && (
+            <div className="flex items-center gap-2">
+              <label htmlFor={termSelectId} className="text-xs font-medium text-surface-700">Term</label>
+              <select
+                id={termSelectId}
+                value={overviewTermId || defaultTermId || settings.termId || ''}
+                onChange={e => { setPickedTermId(e.target.value); setExpandedStudent(null) }}
+                className="input text-sm min-h-[44px] py-2 pr-8 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-500 focus-visible:ring-offset-1"
+              >
+                {!defaultTermId && !overviewTermId && <option value="">Current semester</option>}
+                {termOptions.map(t => (
+                  <option key={t.term_id} value={t.term_id}>
+                    {t.name}{t.term_id === defaultTermId ? ' (current)' : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
           <button type="button" onClick={refresh} aria-label="Refresh" className="p-2 rounded-lg hover:bg-surface-100 text-surface-400 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-500 focus-visible:ring-offset-1 min-h-[44px] min-w-[44px] inline-flex items-center justify-center" title="Refresh">
             <RefreshCw size={16} aria-hidden="true" />
           </button>
@@ -1083,6 +1127,35 @@ function InstructorView() {
           </button>
         </div>
       </div>
+
+      {/* Announces a term change / background refresh without moving focus */}
+      <p role="status" aria-live="polite" className={refreshing ? 'text-xs text-surface-600 flex items-center gap-1.5' : 'sr-only'}>
+        {refreshing ? (
+          <><Loader2 size={12} className="animate-spin" aria-hidden="true" /> Updating volunteer hours…</>
+        ) : (
+          `Showing ${settings.currentSemester || 'the current semester'}.`
+        )}
+      </p>
+
+      {overviewTermId && (
+        <div className="bg-amber-50 border border-amber-200 rounded-xl px-4 py-3 flex items-start gap-3">
+          <Info size={16} className="text-amber-700 mt-0.5 flex-shrink-0" aria-hidden="true" />
+          <div className="text-sm text-amber-900">
+            <strong>Viewing {settings.currentSemester}</strong>
+            {termPhase === 'ended' ? ' — a finished term. These are its final numbers' : termPhase === 'upcoming' ? ' — a term that has not started' : ''}.
+            {' '}Hours counted {formatWindowDate(settings.countStart)} – {formatWindowDate(settings.countEnd)}.
+            Students come from that term's class enrollments, including students archived since.
+            {' '}
+            <button
+              type="button"
+              onClick={() => { setPickedTermId(''); setExpandedStudent(null) }}
+              className="underline font-medium text-amber-900 rounded min-h-[44px] px-1 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-500"
+            >
+              Back to the current term
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Summary Cards */}
       <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
@@ -1108,7 +1181,7 @@ function InstructorView() {
         <div className="text-sm text-purple-800">
           <strong>Requirements:</strong> {settings.midpointHours}h per half
           &nbsp;·&nbsp; Based on enrolled classes with volunteer requirement
-          &nbsp;·&nbsp; Currently Week {summary.currentWeek}
+          &nbsp;·&nbsp; {termPhase === 'current' ? `Currently Week ${summary.currentWeek}` : termPhaseText}
           {settings.secondHalfStart && (
             <> &nbsp;·&nbsp; 2nd half starts {formatWindowDate(settings.secondHalfStart)}{settings.splitSource === 'term' ? ' (term calendar)' : ''}</>
           )}
@@ -1188,7 +1261,10 @@ function InstructorView() {
                       onClick={() => setExpandedStudent(expandedStudent === s.email ? null : s.email)}
                     >
                       <td className="px-4 py-3">
-                        <div className="font-medium text-surface-800">{s.name}</div>
+                        <div className="font-medium text-surface-800">
+                          {s.name}
+                          {s.archived && <span className="ml-1.5 text-[10px] px-1.5 py-0.5 rounded-full border border-surface-200 bg-surface-50 text-surface-600 font-medium">archived</span>}
+                        </div>
                         <div className="text-xs text-surface-400">{s.email}</div>
                       </td>
                       <td className="px-4 py-3 text-center">
@@ -1248,7 +1324,7 @@ function InstructorView() {
                     {expandedStudent === s.email && (
                       <tr>
                         <td colSpan={9} className="bg-surface-50 px-0 py-0">
-                          <StudentDetailPanel studentEmail={s.email} studentName={s.name} />
+                          <StudentDetailPanel studentEmail={s.email} studentName={s.name} termId={overviewTermId} />
                         </td>
                       </tr>
                     )}
@@ -1348,14 +1424,14 @@ function secondHalfStatusLabel(status) {
 
 // ─── Student Detail Panel (expanded row in instructor table) ─────────────────
 
-function StudentDetailPanel({ studentEmail, studentName }) {
+function StudentDetailPanel({ studentEmail, studentName, termId = '' }) {
   const {
     entries, pendingEntries, pendingEdits,
     loading, saving,
     instructorEditTimeClock, instructorEditRequest,
     instructorAddEntry, instructorDeleteTimeClock, instructorDeleteRequest,
     refresh,
-  } = useStudentVolunteerDetail(studentEmail)
+  } = useStudentVolunteerDetail(studentEmail, termId)
 
   const [editTarget, setEditTarget] = useState(null) // { type: 'timeclock' | 'request', entry }
   const [showAddModal, setShowAddModal] = useState(false)
@@ -2340,6 +2416,14 @@ function VolunteerReportModal({ students, settings, summary, onClose, onGenerate
           midpointWeek: settings.midpointWeek,
           secondHalfStart: settings.secondHalfStart || '',
           currentWeek: summary.currentWeek,
+          // Set when the report is for a term other than the one in session.
+          termNote: (() => {
+            const d = new Date()
+            const t = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+            if (settings.semesterEnd && t > settings.semesterEnd) return `Ended ${formatWindowDate(settings.semesterEnd)}`
+            if (settings.semesterStart && t < settings.semesterStart) return `Starts ${formatWindowDate(settings.semesterStart)}`
+            return ''
+          })(),
         },
         classSummary: {
           total: summary.total,
@@ -2560,8 +2644,8 @@ function VolunteerReportView({ reportData, onClose }) {
               </span>
             </div>
             <div>
-              <span className="text-surface-500">Current Week:</span>{' '}
-              <span className="font-bold text-surface-900">Week {requirements.currentWeek}</span>
+              <span className="text-surface-500">{requirements.termNote ? 'Term:' : 'Current Week:'}</span>{' '}
+              <span className="font-bold text-surface-900">{requirements.termNote || `Week ${requirements.currentWeek}`}</span>
             </div>
             {mode === 'all' && (
               <div>
