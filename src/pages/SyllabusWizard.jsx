@@ -698,7 +698,12 @@ function CreateCMSSClassModal({ syllabusData, onClose, terms = [] }) {
         finals_start: d10(termCal.finals_start), finals_end: d10(termCal.finals_end) }
     : { start_date: syllabusData.begin_date || '', end_date: syllabusData.end_date || '',
         spring_break_start: syllabusData.spring_break_start || '', spring_break_end: syllabusData.spring_break_end || '',
-        finals_start: syllabusData.finals_start || '', finals_end: syllabusData.finals_end || '' }
+        // A first-8-weeks class ends before finals week. A syllabus can still
+        // hold the semester's finals dates (filled in before its length was
+        // set), and copying them is how CLS1031 / CLS1034 ended up with a May
+        // finals week on a class that ends in March.
+        finals_start: declaredRuns === 'first' ? '' : (syllabusData.finals_start || ''),
+        finals_end:   declaredRuns === 'first' ? '' : (syllabusData.finals_end || '') }
 
   const [classData, setClassData] = useState({
     course_id: syllabusData.course_id || '',
@@ -760,15 +765,16 @@ function CreateCMSSClassModal({ syllabusData, onClose, terms = [] }) {
           credits_lab:        syllabusData.credits_lab === '' || syllabusData.credits_lab == null ? null : parseFloat(syllabusData.credits_lab),
           term_id:            term?.term_id || null,
           runs,
-          override_term_dates: term ? !classMatchesTerm({ ...classData, runs }, term) : false,
+          override_term_dates: term ? !classMatchesTerm({ ...classData, runs, ...(runs === 'first' ? { finals_start: '', finals_end: '' } : {}) }, term) : false,
           last_drop_date:     syllabusData.last_drop_date || null,
           last_withdraw_date: syllabusData.last_withdraw_date || null,
           start_date:         classData.start_date || null,
           end_date:           classData.end_date || null,
           spring_break_start: classData.spring_break_start || null,
           spring_break_end:   classData.spring_break_end || null,
-          finals_start:       classData.finals_start || null,
-          finals_end:         classData.finals_end || null,
+          // Never on a first-8-weeks class, whatever the form holds.
+          finals_start:       runs === 'first' ? null : (classData.finals_start || null),
+          finals_end:         runs === 'first' ? null : (classData.finals_end || null),
           created_at:         new Date().toISOString(),
         }).select()
 
@@ -962,16 +968,24 @@ function CreateCMSSClassModal({ syllabusData, onClose, terms = [] }) {
                     <input id="ccm-sb-end" type="date" value={classData.spring_break_end} onChange={e => upd('spring_break_end', e.target.value)}
                       className="w-full px-3 py-2 border border-surface-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-brand-500/40" />
                   </div>
-                  <div>
-                    <label htmlFor="ccm-finals-start" className="block text-xs font-semibold text-surface-600 uppercase tracking-wide mb-1">Finals Start</label>
-                    <input id="ccm-finals-start" type="date" value={classData.finals_start} onChange={e => upd('finals_start', e.target.value)}
-                      className="w-full px-3 py-2 border border-surface-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-brand-500/40" />
-                  </div>
-                  <div>
-                    <label htmlFor="ccm-finals-end" className="block text-xs font-semibold text-surface-600 uppercase tracking-wide mb-1">Finals End</label>
-                    <input id="ccm-finals-end" type="date" value={classData.finals_end} onChange={e => upd('finals_end', e.target.value)}
-                      className="w-full px-3 py-2 border border-surface-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-brand-500/40" />
-                  </div>
+                  {declaredRuns === 'first' ? (
+                    <p className="col-span-2 text-xs text-surface-600">
+                      First 8 weeks classes end before finals week, so no finals dates are saved on this class.
+                    </p>
+                  ) : (
+                    <>
+                      <div>
+                        <label htmlFor="ccm-finals-start" className="block text-xs font-semibold text-surface-600 uppercase tracking-wide mb-1">Finals Start</label>
+                        <input id="ccm-finals-start" type="date" value={classData.finals_start} onChange={e => upd('finals_start', e.target.value)}
+                          className="w-full px-3 py-2 border border-surface-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-brand-500/40" />
+                      </div>
+                      <div>
+                        <label htmlFor="ccm-finals-end" className="block text-xs font-semibold text-surface-600 uppercase tracking-wide mb-1">Finals End</label>
+                        <input id="ccm-finals-end" type="date" value={classData.finals_end} onChange={e => upd('finals_end', e.target.value)}
+                          className="w-full px-3 py-2 border border-surface-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-brand-500/40" />
+                      </div>
+                    </>
+                  )}
                 </>
               )}
             </div>
@@ -2130,6 +2144,13 @@ function Step4Dates({ data, update, term, cls, onApplyToClass, onCreateClass }) 
   // field by field. Reading term.begin_date / term.end_date directly is what
   // made an 8-week section inherit the full term's dates: the length was
   // recorded on step 3 but nothing here ever looked at it.
+  // Is this a first-8-weeks section? The class decides when there is one — by
+  // its Runs setting, or by its dates when those say first half (≤ 10.5 weeks,
+  // starting at the term begin) even though Runs was never set.
+  const firstHalf = cls
+    ? (cls.runs === 'first' || (!!cls.start_date && !!cls.end_date && inferRuns(cls, term) === 'first'))
+    : runs === 'first'
+
   const expected = useMemo(() => {
     if (!term && !cls) return null
     const e = {}
@@ -2153,9 +2174,21 @@ function Step4Dates({ data, update, term, cls, onApplyToClass, onCreateClass }) 
       // Break / finals as the class actually has them (an 8-week section has no
       // finals week; a break only applies when it falls inside its dates).
       for (const f of ['spring_break_start', 'spring_break_end', 'finals_start', 'finals_end']) e[f] = cls[f] ? String(cls[f]).substring(0, 10) : ''
+      // …but don't trust them blindly. A class row can still hold the full
+      // term's finals week after it became a first-8-weeks section (dates kept
+      // on its own calendar, or finals copied over before the length was set).
+      // Offering "Term says May 10. Use it" on a course that ends in March is
+      // wrong, and the fill-blanks pass below would put it on the syllabus.
+      // Same rules calendarFromTerm() applies to a term: a first-half section
+      // has no finals week, and a break only counts inside the section's dates.
+      if (firstHalf) { e.finals_start = ''; e.finals_end = '' }
+      const sb = e.spring_break_start
+      if (sb && e.begin_date && e.end_date && (sb < e.begin_date || sb > e.end_date)) {
+        e.spring_break_start = ''; e.spring_break_end = ''
+      }
     }
     return e
-  }, [term, cls, runs])
+  }, [term, cls, runs, firstHalf])
   const source = cls
     ? `${cls.course_id} (class)`
     : term ? `${term.name} (term${runs === 'full' ? '' : ` · ${RUNS[runs]}`})` : ''
@@ -2315,6 +2348,23 @@ function Step4Dates({ data, update, term, cls, onApplyToClass, onCreateClass }) 
             <Field key={f} label={label} hint={<Status f={f} />}><TI value={data[f]} onChange={v => update(f, v)} type="date" /></Field>
           ))}
         </div>
+        {/* First-8-weeks sections end before finals week — say so, and offer to
+            clear finals dates an earlier visit may have filled in. */}
+        {firstHalf && (
+          <p className="mt-3 text-xs text-surface-600" role="status">
+            First 8 weeks courses end before finals week, so no finals dates are suggested and none print on the syllabus when these are blank.
+            {(data.finals_start || data.finals_end) && (
+              <>
+                {' '}This syllabus still has finals dates saved.{' '}
+                <button type="button"
+                  onClick={() => { update('finals_start', ''); update('finals_end', '') }}
+                  className="inline-flex items-center underline font-semibold text-amber-800 min-h-[44px] px-1 rounded focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-500 focus-visible:ring-offset-1">
+                  Clear finals dates
+                </button>
+              </>
+            )}
+          </p>
+        )}
       </div>
 
       {/* Optional one-off notes for this course this semester (tour, guest speaker…) */}
@@ -3512,7 +3562,7 @@ export default function SyllabusWizard({ onClose, initialCourseId = null, initia
         // `runs` goes with the dates — pushing 8-week dates onto a class still
         // marked 'full' would leave the two disagreeing the moment anything
         // re-derives the class calendar from its term.
-        : { runs: ['full', 'first', 'second'].includes(data.runs) ? data.runs : 'full', start_date: data.begin_date || null, end_date: data.end_date || null, spring_break_start: data.spring_break_start || null, spring_break_end: data.spring_break_end || null, finals_start: data.finals_start || null, finals_end: data.finals_end || null, last_drop_date: data.last_drop_date || null, last_withdraw_date: data.last_withdraw_date || null, override_term_dates: true }
+        : { runs: ['full', 'first', 'second'].includes(data.runs) ? data.runs : 'full', start_date: data.begin_date || null, end_date: data.end_date || null, spring_break_start: data.spring_break_start || null, spring_break_end: data.spring_break_end || null, finals_start: nextRuns === 'first' ? null : (data.finals_start || null), finals_end: nextRuns === 'first' ? null : (data.finals_end || null), last_drop_date: data.last_drop_date || null, last_withdraw_date: data.last_withdraw_date || null, override_term_dates: true }
       // No updated_at: the classes table has no such column (it appears in
       // neither convention in TIMESTAMP_CONVENTIONS.md, and every other write
       // here omits it). Sending it failed the whole update with
@@ -3662,8 +3712,20 @@ export default function SyllabusWizard({ onClose, initialCourseId = null, initia
       put('end_date', d10(data.end_date), 'end date', d10(cmmsClass.end_date))
       put('spring_break_start', d10(data.spring_break_start), 'spring break', d10(cmmsClass.spring_break_start))
       put('spring_break_end', d10(data.spring_break_end), 'spring break end', d10(cmmsClass.spring_break_end))
-      put('finals_start', d10(data.finals_start), 'finals', d10(cmmsClass.finals_start))
-      put('finals_end', d10(data.finals_end), 'finals end', d10(cmmsClass.finals_end))
+      // A first-8-weeks class has no finals week: never copy one onto it, and
+      // take off any it is still carrying. Uses the length the class will have
+      // after this sync (the syllabus's when it says, else the class's own).
+      const runsAfter = ['full', 'first', 'second'].includes(data.runs) ? data.runs : (cmmsClass.runs || 'full')
+      if (runsAfter === 'first') {
+        if (cmmsClass.finals_start || cmmsClass.finals_end) {
+          next.finals_start = null
+          next.finals_end = null
+          changes.push('finals week removed (first 8 weeks)')
+        }
+      } else {
+        put('finals_start', d10(data.finals_start), 'finals', d10(cmmsClass.finals_start))
+        put('finals_end', d10(data.finals_end), 'finals end', d10(cmmsClass.finals_end))
+      }
     }
     put('last_drop_date', d10(data.last_drop_date), 'last day to drop', d10(cmmsClass.last_drop_date))
     put('last_withdraw_date', d10(data.last_withdraw_date), 'last day to withdraw', d10(cmmsClass.last_withdraw_date))
