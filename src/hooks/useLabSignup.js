@@ -11,7 +11,10 @@ import { parseLunch, lunchOverlapsHour, lunchPortionOfHour, formatLunchStart, fo
 // ─── Constants ──────────────────────────────────────────────────────────────
 
 /**
- * Pre-semester signup lead window (days).
+ * Pre-semester signup lead window (days) — the DEFAULT.
+ *
+ * The live value is the `lab_signup_lead_days` setting (Settings → General →
+ * Lab Signup); this number is used when that setting is missing or not valid.
  *
  * A student's class appears in the Lab Signup picker starting this many days
  * BEFORE the class's start_date, so students can book week-1 lab slots ahead
@@ -25,6 +28,15 @@ import { parseLunch, lunchOverlapsHour, lunchPortionOfHour, formatLunchStart, fo
  * hours can't be earned before a class begins.
  */
 export const SIGNUP_LEAD_DAYS = 14
+const MAX_SIGNUP_LEAD_DAYS = 120
+
+/** `lab_signup_lead_days` setting → whole days, 0–120 (0 = on the start date). */
+export function parseSignupLeadDays(value) {
+  const text = String(value ?? '').trim()
+  const n = text === '' ? NaN : Number(text)
+  if (!Number.isFinite(n) || n < 0) return SIGNUP_LEAD_DAYS
+  return Math.min(Math.floor(n), MAX_SIGNUP_LEAD_DAYS)
+}
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
@@ -971,7 +983,7 @@ export function useLabCalendarActions() {
 
 // ─── Lab Signup Data (Combined Load) ────────────────────────────────────────
 
-export function useLabSignupData(weekStart, weeksToDisplay = 4, visibleDays = [1, 2, 3, 4]) {
+export function useLabSignupData(weekStart, weeksToDisplay = 4, visibleDays = [1, 2, 3, 4], leadDays = SIGNUP_LEAD_DAYS) {
   const { profile } = useAuth()
   // makeup: { [weekStartKey]: { [courseId]: { hours, requests, windowDays } } }
   //   — approved-request (absence / late submission) make-up hours that add to a class's required hours
@@ -995,13 +1007,13 @@ export function useLabSignupData(weekStart, weeksToDisplay = 4, visibleDays = [1
       const userClasses = (profile.classes || '').split(',').map(c => c.trim()).filter(Boolean)
 
       if (userClasses.length > 0 && profile.role !== 'Instructor') {
-        // Lead window: include classes starting up to SIGNUP_LEAD_DAYS from
+        // Lead window: include classes starting up to leadDays (setting) from
         // now so students can sign up before the semester begins. Cutoff is
         // built from LOCAL date parts (project convention for date-only
         // strings) — toISOString() is real UTC and rolls a day ahead in the
         // evening.
         const cutoff = new Date()
-        cutoff.setDate(cutoff.getDate() + SIGNUP_LEAD_DAYS)
+        cutoff.setDate(cutoff.getDate() + leadDays)
         const cutoffStr = formatDateKey(cutoff)
         // Finished classes drop out: end_date must be on/after the first
         // displayed week (still Active in the DB, but nothing left to sign up
@@ -1266,7 +1278,7 @@ export function useLabSignupData(weekStart, weeksToDisplay = 4, visibleDays = [1
     } finally {
       setLoading(false)
     }
-  }, [weekStart, weeksToDisplay, visibleDays, profile])
+  }, [weekStart, weeksToDisplay, visibleDays, leadDays, profile])
 
   useEffect(() => { fetch() }, [fetch])
 

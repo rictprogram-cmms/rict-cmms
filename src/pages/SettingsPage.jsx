@@ -238,6 +238,16 @@ const SETTING_META = {
       effect: 'Default 2. Closed-day proration does not apply to finals week; approved-request make-up hours still add on top.',
     },
   },
+  lab_signup_lead_days: {
+    label: 'Lab Signup — Days Before Class Starts',
+    type: 'number', category: 'Lab Signup',
+    desc: 'How many days before a class starts students can begin signing up for its lab hours.',
+    details: {
+      what: 'A class appears on a student\'s Lab Signup page this many days before the class\'s start date.',
+      where: 'Lab Signup page (students and Work Study).',
+      effect: 'Default 14. Use a whole number from 0 (the day class starts) to 120. Blank or invalid values use 14. Example: 14 days before a January 11 start is December 28. Days must still be set to Open on the Lab Calendar, and the Sunday sign-up deadline does not change. Students see a new value the next time they open the page.',
+    },
+  },
   lab_weeks_to_display: {
     label: 'Lab Signup — Weeks to Show',
     type: 'number', category: 'Lab Signup',

@@ -8,6 +8,7 @@ import {
   useStudentsList, useInstructorSignup,
   formatDateKey, formatHour, getHourFromTime, getWeekStart,
   timeToMinutes, minutesToTimeStr, findOverlappingClosure,
+  SIGNUP_LEAD_DAYS, parseSignupLeadDays,
 } from '@/hooks/useLabSignup'
 import { useDialogA11y } from '@/hooks/useDialogA11y'
 import { prorationForWeek, prorateHours, useClosureOverlay, mondayKeyOf, buildClosureOverlay, weekSignupRequirement, fetchFinalsRequiredHours, DEFAULT_FINALS_REQUIRED_HOURS } from '@/lib/closureProration'
@@ -154,7 +155,7 @@ function WeeklySignupTab() {
   const [weekStart, setWeekStart] = useState(() => getWeekStart(new Date()))
 
   // Load lab signup settings from DB
-  const [labSettings, setLabSettings] = useState({ visibleDays: [1, 2, 3, 4], weeksToDisplay: 4 })
+  const [labSettings, setLabSettings] = useState({ visibleDays: [1, 2, 3, 4], weeksToDisplay: 4, leadDays: SIGNUP_LEAD_DAYS })
   const [settingsLoaded, setSettingsLoaded] = useState(false)
 
   useEffect(() => {
@@ -162,7 +163,7 @@ function WeeklySignupTab() {
       const { data, error } = await supabase
         .from('settings')
         .select('setting_key, setting_value')
-        .in('setting_key', ['lab_visible_days', 'lab_weeks_to_display'])
+        .in('setting_key', ['lab_visible_days', 'lab_weeks_to_display', 'lab_signup_lead_days'])
       if (error) console.warn('[LabSignup] settings load failed, using defaults:', error.message)
 
       if (data) {
@@ -176,7 +177,7 @@ function WeeklySignupTab() {
           ? parseInt(map.lab_weeks_to_display) || 4
           : 4
 
-        setLabSettings({ visibleDays: days, weeksToDisplay: weeks })
+        setLabSettings({ visibleDays: days, weeksToDisplay: weeks, leadDays: parseSignupLeadDays(map.lab_signup_lead_days) })
       }
       setSettingsLoaded(true)
     }
@@ -246,7 +247,7 @@ function WeeklySignupTab() {
   }, [])
 
   const { weeks, hours, slots, classes, makeup, loading, refresh } = useLabSignupData(
-    settingsLoaded ? weekStart.toISOString() : null, labSettings.weeksToDisplay, labSettings.visibleDays
+    settingsLoaded ? weekStart.toISOString() : null, labSettings.weeksToDisplay, labSettings.visibleDays, labSettings.leadDays
   )
   const { signUpBatchMultiClass, cancelSignup, submitPostDeadlineRequest, saving } = useLabSignupActions()
 
@@ -692,7 +693,7 @@ function WeeklySignupTab() {
                   {classes.filter(cls => {
                     // Hide a class from weeks that fall entirely AFTER it has
                     // ended (end_date / finals_end). Weeks BEFORE start_date
-                    // stay visible so the SIGNUP_LEAD_DAYS early window works.
+                    // stay visible so the lab_signup_lead_days early window works.
                     const lastDay = [cls.endDate, cls.finalsEnd].filter(Boolean).sort().pop()
                     const firstGridDay = week.days?.[0]?.date
                     return !(lastDay && firstGridDay && firstGridDay > lastDay)
