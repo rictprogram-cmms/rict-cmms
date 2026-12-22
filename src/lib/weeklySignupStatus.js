@@ -8,8 +8,9 @@
  * name). The numbers come from the SAME engine Lab Signup and Attendance
  * Reports use, so the dashboard can never disagree with what the student sees:
  *
- *   required (per class) = weekBaseRequirement()   ← closures, first/last partial
- *                                                    week, finals / split week
+ *   required (per class) = weekSignupRequirement() ← closures, first/last partial
+ *                                                    week, finals / split week,
+ *                                                    minus hours done at an off-site event
  *                        + approved make-up hours  ← fetchMakeupOverlay()
  *   signed   (per class) = Confirmed lab_signup rows that week for that class
  *                          (one row = one hour, as on Lab Signup)
@@ -76,7 +77,7 @@
 
 import { supabase } from '@/lib/supabase'
 import { mustData } from '@/lib/supabaseData'
-import { fetchClosureOverlay, weekBaseRequirement, mondayKeyOf } from '@/lib/closureProration'
+import { fetchClosureOverlay, weekSignupRequirement, mondayKeyOf } from '@/lib/closureProration'
 import { fetchMakeupOverlay, getMakeupHours } from '@/hooks/useMakeupHours'
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -271,7 +272,7 @@ export function computeWeeklySignupStatus({ mondayKey, people, classRows, signup
     const mySigned = signedBy.get(email) || new Map()
     const allDoneDate = allDoneBy.get(email) || ''
     const perClass = mine.map(c => {
-      const base = weekBaseRequirement(closureOverlay, { baseHours: c.required_hours, mondayKey: monday, cls: c })
+      const base = weekSignupRequirement(closureOverlay, { baseHours: c.required_hours, mondayKey: monday, cls: c })
       const makeup = getMakeupHours(makeupOverlay, email, monday, c.course_id)
         || getMakeupHours(makeupOverlay, email, monday, c.class_id)
       const required = round2((base?.hours || 0) + makeup)

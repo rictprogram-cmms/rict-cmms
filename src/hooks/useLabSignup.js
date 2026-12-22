@@ -243,9 +243,28 @@ function formatBlocksLabel(blocks) {
     .join('; ')
 }
 
+/** Audit wording for lab_calendar.keep_required_hours (Closed days only). */
+function formatKeepHours(keep) {
+  return keep ? 'required hours not reduced' : 'required hours reduced'
+}
+
+/** lab_calendar.signup_hours_per_class → number, or null when blank (= automatic). */
+export function parseSignupHours(value) {
+  if (value === null || value === undefined || String(value).trim() === '') return null
+  const n = Number(value)
+  return Number.isFinite(n) ? n : null
+}
+
+function formatSignupHours(value) {
+  const n = parseSignupHours(value)
+  return n === null ? 'automatic' : `${n} per class`
+}
+
 /** One-line snapshot of a lab_calendar payload, for Create/Delete audit rows. */
 function describeLabDay(row) {
   const parts = [row.status || 'Open']
+  if (row.status === 'Closed') parts.push(formatKeepHours(row.keep_required_hours))
+  if (row.keep_required_hours) parts.push(`hours to book ${formatSignupHours(row.signup_hours_per_class)}`)
   parts.push(`${formatTimeLabel(row.start_time)} – ${formatTimeLabel(row.end_time)}`)
   parts.push(`max ${row.max_students ?? 24}`)
   parts.push(`lunch ${formatLunchLabel(row.lunch_hour)}`)
@@ -269,6 +288,13 @@ function diffLabDay(existing, next) {
   }
 
   cmp('Status', existing.status || 'Open', next.status)
+
+  // Only meaningful on a Closed day; undefined before the 20261222 migration
+  const oldKeep = existing.keep_required_hours === true
+  const newKeep = next.keep_required_hours === true
+  cmp('Weekly hours', oldKeep, newKeep, formatKeepHours(oldKeep), formatKeepHours(newKeep))
+  cmp('Hours to book', parseSignupHours(existing.signup_hours_per_class), parseSignupHours(next.signup_hours_per_class),
+    formatSignupHours(existing.signup_hours_per_class), formatSignupHours(next.signup_hours_per_class))
 
   const oldHours = `${timeToMinutes(existing.start_time)}-${timeToMinutes(existing.end_time)}`
   const newHours = `${timeToMinutes(next.start_time)}-${timeToMinutes(next.end_time)}`
@@ -546,6 +572,8 @@ export function useLabCalendar(year, month) {
         lunchHour: parseLunch(row.lunch_hour),
         notes: row.notes || '',
         closedBlocks: normalizeClosedBlocks(row.closed_blocks),
+        keepRequiredHours: row.status === 'Closed' && row.keep_required_hours === true,
+        signupHours: parseSignupHours(row.signup_hours_per_class),
       }
     })
     setEntries(map)
@@ -593,6 +621,15 @@ export function useLabCalendarActions() {
         lunch_hour: dayData.lunchHour || null,
         notes: dayData.notes || '',
         closed_blocks: normalizeClosedBlocks(dayData.closedBlocks),
+      }
+
+      // Closed but still owing full weekly hours (e.g. a tournament). Always
+      // false on an Open day. Sent only when the column exists or is needed,
+      // so ordinary saves keep working before the 20261222 migration is run.
+      const keepHours = payload.status === 'Closed' && !!dayData.keepRequiredHours
+      if (keepHours || (existing && 'keep_required_hours' in existing)) {
+        payload.keep_required_hours = keepHours
+        payload.signup_hours_per_class = keepHours ? parseSignupHours(dayData.signupHours) : null
       }
 
       if (existing) {
@@ -1018,6 +1055,8 @@ export function useLabSignupData(weekStart, weeksToDisplay = 4, visibleDays = [1
           lunchHour: lunchH,
           isOpen: row.status === 'Open',
           closedBlocks: normalizeClosedBlocks(row.closed_blocks),
+          keepRequiredHours: row.status === 'Closed' && row.keep_required_hours === true,
+          signupHours: parseSignupHours(row.signup_hours_per_class),
         }
         if (row.status === 'Open') {
           for (let h = startH; h < endH; h++) allHoursSet.add(h)
@@ -1125,6 +1164,8 @@ export function useLabSignupData(weekStart, weeksToDisplay = 4, visibleDays = [1
             notes: config ? config.notes : '',
             hasEntry: !!config,
             closedBlocks: config?.closedBlocks || [],
+            keepRequiredHours: !!config?.keepRequiredHours,
+            signupHours: config?.signupHours ?? null,
           })
 
           // Build slots

@@ -10,7 +10,7 @@ import {
   timeToMinutes, minutesToTimeStr, findOverlappingClosure,
 } from '@/hooks/useLabSignup'
 import { useDialogA11y } from '@/hooks/useDialogA11y'
-import { prorationForWeek, prorateHours, useClosureOverlay, mondayKeyOf, buildClosureOverlay, weekBaseRequirement, fetchFinalsRequiredHours, DEFAULT_FINALS_REQUIRED_HOURS } from '@/lib/closureProration'
+import { prorationForWeek, prorateHours, useClosureOverlay, mondayKeyOf, buildClosureOverlay, weekSignupRequirement, fetchFinalsRequiredHours, DEFAULT_FINALS_REQUIRED_HOURS } from '@/lib/closureProration'
 import ConfirmDialog from '@/components/ConfirmDialog'
 import { supabase } from '@/lib/supabase'
 import { mustData } from '@/lib/supabaseData'
@@ -53,7 +53,7 @@ function weekClosureItems(week) {
   for (const day of week?.days || []) {
     const when = formatShortDay(day.date)
     if (day.hasEntry && day.isClosed) {
-      items.push({ key: `${day.date}_day`, when, time: 'All day', reason: (day.notes || '').trim() || 'Lab closed' })
+      items.push({ key: `${day.date}_day`, when, time: 'All day', reason: (day.notes || '').trim() || 'Lab closed', keepsHours: !!day.keepRequiredHours })
     } else if (day.isOpen) {
       for (const b of day.closedBlocks || []) {
         items.push({
@@ -413,22 +413,32 @@ function WeeklySignupTab() {
   const [finalsHours, setFinalsHours] = useState(DEFAULT_FINALS_REQUIRED_HOURS)
   useEffect(() => { fetchFinalsRequiredHours().then(setFinalsHours) }, [])
 
-  // ── Base weekly requirement (program policy) ──
+  // ── Hours to BOOK this week (program policy) ──
   // Finals week → flat exam hours; finals starting mid-week → regular days
   // prorated + exam hours; otherwise required × (open / scheduled) for Closed
   // lab days. Computed from the week's own day data (already loaded for the
   // grid), so a day marked Closed on the Lab Calendar re-prorates on refresh.
+  // Hours done at an off-site event (closed day that keeps full hours) are
+  // left out here and shown as a note on the tile (req.eventLabel).
   // Make-up hours are added by the tile AFTER this.
   const getWeekRequirement = useCallback((weekIdx, cls) => {
     const week = weeks[weekIdx]
     if (!week) return null
     const closedDates = week.days.filter(d => d.hasEntry && d.isClosed).map(d => d.date)
+    const keepHoursDates = week.days.filter(d => d.hasEntry && d.isClosed && d.keepRequiredHours).map(d => d.date)
+    const signupHoursByDate = {}
+    const reasons = {}
+    week.days.forEach(d => {
+      if (!d.isClosed || !d.keepRequiredHours) return
+      if (d.signupHours != null) signupHoursByDate[d.date] = d.signupHours
+      if (d.notes) reasons[d.date] = d.notes
+    })
     // The signup grid anchors weeks on SUNDAY (week.weekStart); proration is
     // Monday-anchored app-wide, so use the Monday inside this grid week.
     const monday = new Date(week.weekStart + 'T00:00:00')
     if (monday.getDay() === 0) monday.setDate(monday.getDate() + 1)
-    const overlay = buildClosureOverlay({ closedDates, visibleDays: labSettings.visibleDays, finalsHours })
-    return weekBaseRequirement(overlay, { baseHours: cls?.requiredHours, mondayKey: formatDateKey(monday), cls })
+    const overlay = buildClosureOverlay({ closedDates, keepHoursDates, signupHoursByDate, reasons, visibleDays: labSettings.visibleDays, finalsHours })
+    return weekSignupRequirement(overlay, { baseHours: cls?.requiredHours, mondayKey: formatDateKey(monday), cls })
   }, [weeks, labSettings.visibleDays, finalsHours])
 
   // ── Get all week selections (new) across all classes for a specific week ──
@@ -695,14 +705,17 @@ function WeeklySignupTab() {
                     const closure = req?.closure
                     const baseRequired = req?.hours ?? cls.requiredHours
                     const required = baseRequired + muHours
-                    const closureLabel = req?.closureLabel || ''
+                    const eventLabel = req?.eventLabel || ''
+                    const closureLabel = eventLabel ? '' : (req?.closureLabel || '')
                     const isActive = activeClassId === cls.courseId
                     const isComplete = required > 0 && progress >= required
                     const muStatus = muHours > 0 ? weekMuStatus?.[cls.courseId] : null
                     const muLabel = muHours > 0
                       ? ` Includes ${muHours} make-up hour${muHours === 1 ? '' : 's'} from an approved absence or late-submission request — schedule on ${(muStatus?.windowDays || []).map(d => formatShortDay(d)).join(' or ')}.`
                       : ''
-                    const clLabel = req?.finalsSplit
+                    const clLabel = eventLabel
+                      ? ` To book in Lab Sign Up, ${eventLabel}.`
+                      : req?.finalsSplit
                       ? ` Finals start mid-week: ${closureLabel} prorated plus ${req.examHours} exam hour${req.examHours === 1 ? '' : 's'}.`
                       : isFinals
                         ? ` Finals week: ${finalsHours} hour${finalsHours === 1 ? '' : 's'} required for the exam.`
@@ -765,6 +778,12 @@ function WeeklySignupTab() {
                             aria-hidden="true"
                           >
                             <Ban size={9} aria-hidden="true" /> {closure.open}/{closure.scheduled} days
+                          </span>
+                        )}
+                        {/* Off-site event note: hours owed this week that aren't booked here */}
+                        {eventLabel && (
+                          <span className="mt-1 text-[11px] font-semibold leading-snug text-surface-700 max-w-[14rem] whitespace-normal" aria-hidden="true">
+                            {eventLabel.charAt(0).toUpperCase() + eventLabel.slice(1)}
                           </span>
                         )}
                         {/* Make-up badge (approved request hours added to this week) */}
@@ -1028,6 +1047,9 @@ function WeeklySignupTab() {
                         <span className="font-semibold text-surface-900">{it.when}</span>
                         <span className="text-surface-500">{it.time}</span>
                         <span className="text-red-800">{it.reason}</span>
+                        {it.keepsHours && (
+                          <span className="font-semibold text-surface-900">Your required hours are not reduced for this day.</span>
+                        )}
                       </li>
                     ))}
                   </ul>
@@ -1444,6 +1466,10 @@ function LabCalendarTab() {
       closedBlocks: Array.isArray(entry?.closedBlocks)
         ? entry.closedBlocks.map(b => ({ ...b }))
         : [],
+      // Closed day that still owes full weekly hours (default: reduce them)
+      keepRequiredHours: !!entry?.keepRequiredHours,
+      // Text while editing; '' = work it out from the open days
+      signupHours: entry?.signupHours != null ? String(entry.signupHours) : '',
     })
   }
 
@@ -1498,6 +1524,13 @@ function LabCalendarTab() {
     // (before 2026-11-10 this path saved straight through and left students
     // holding sign-ups on a closed day that they couldn't cancel).
     if (editingDay.status !== 'Open') {
+      if (editingDay.keepRequiredHours && String(editingDay.signupHours || '').trim() !== '') {
+        const n = Number(editingDay.signupHours)
+        if (!Number.isInteger(n) || n < 0 || n > 40) {
+          toast.error('Hours to book must be a whole number from 0 to 40, or left blank.')
+          return
+        }
+      }
       const reason = (editingDay.notes || '').trim() || 'Lab closed'
       const conflicts = await findConflictingSignups(editingDay.date, [], { wholeDay: true, reason })
       if (conflicts === null) return            // read failed — nothing saved (toast already shown)
@@ -1663,6 +1696,7 @@ function LabCalendarTab() {
                 aria-label={
                   `${cell.date}` +
                   (entry ? ` — ${entry.status}` : ' — Not set') +
+                  (entry?.keepRequiredHours ? ', required hours not reduced' : '') +
                   (closureCount > 0 ? `, ${closureCount} closed period${closureCount === 1 ? '' : 's'}` : '') +
                   '. Click to edit.'
                 }
@@ -1689,6 +1723,9 @@ function LabCalendarTab() {
                       <div className="text-[9px] text-surface-500 mt-0.5">
                         {entry.startHour}-{entry.endHour}h · {entry.maxStudents}/hr
                       </div>
+                    )}
+                    {entry.keepRequiredHours && (
+                      <div className="text-[10px] font-semibold text-surface-700 mt-0.5">Full hours</div>
                     )}
                     {entry.notes && (
                       <div className="text-[9px] text-surface-400 truncate">{entry.notes}</div>
@@ -1734,6 +1771,15 @@ function LabCalendarTab() {
                   aria-pressed={editingDay.status === 'Closed'}
                 >Lab Closed</button>
               </div>
+
+              {editingDay.status === 'Closed' && (
+                <ClosedDayHoursChoice
+                  keepRequiredHours={!!editingDay.keepRequiredHours}
+                  onChange={(keep) => setEditingDay(d => ({ ...d, keepRequiredHours: keep }))}
+                  signupHours={editingDay.signupHours}
+                  onSignupHoursChange={(v) => setEditingDay(d => ({ ...d, signupHours: v }))}
+                />
+              )}
 
               {editingDay.status === 'Open' && (
                 <>
@@ -1792,7 +1838,7 @@ function LabCalendarTab() {
               </label>
 
               {/* Closure impact on required hours (program policy) */}
-              <ClosureImpactNote date={editingDay.date} pendingStatus={editingDay.status} />
+              <ClosureImpactNote date={editingDay.date} pendingStatus={editingDay.status} pendingKeepHours={!!editingDay.keepRequiredHours} pendingSignupHours={editingDay.signupHours} />
             </div>
             <div className="px-4 py-3 border-t border-surface-200 flex justify-between flex-shrink-0">
               <button onClick={handleDelete} disabled={saving}
@@ -1827,6 +1873,73 @@ function LabCalendarTab() {
   )
 }
 
+// ─── Closed-day hours choice (Lab Calendar edit modal) ──────────────────────
+//
+// Shown only while a day is set to Closed. "Reduce" is the normal closure
+// policy; "Keep full hours" is for days the class works somewhere else (e.g. a
+// robotics tournament), saved as lab_calendar.keep_required_hours. Native
+// radios in a fieldset: arrow keys and screen-reader grouping work as standard.
+
+function ClosedDayHoursChoice({ keepRequiredHours, onChange, signupHours, onSignupHoursChange }) {
+  const options = [
+    { keep: false, label: 'Reduce required hours', hint: 'Holiday, weather, instructor out' },
+    { keep: true, label: 'Keep full hours', hint: 'Students work elsewhere, such as a tournament' },
+  ]
+  return (
+    <fieldset>
+      <legend className="text-xs font-medium text-surface-600 mb-1">Required hours this week</legend>
+      <div className="space-y-2">
+        {options.map(o => {
+          const checked = keepRequiredHours === o.keep
+          return (
+            <label
+              key={String(o.keep)}
+              className={`flex items-center gap-3 min-h-[44px] px-3 py-2 rounded-lg border-2 cursor-pointer transition-colors focus-within:ring-2 focus-within:ring-brand-500 focus-within:ring-offset-1 ${
+                checked ? 'border-brand-500 bg-brand-50' : 'border-surface-200 hover:border-surface-300'
+              }`}
+            >
+              <input
+                type="radio"
+                name="closed-day-hours"
+                checked={checked}
+                onChange={() => onChange(o.keep)}
+                className="w-4 h-4 flex-shrink-0"
+              />
+              <span>
+                <span className="block text-sm font-medium text-surface-900">{o.label}</span>
+                <span className="block text-xs text-surface-600">{o.hint}</span>
+              </span>
+            </label>
+          )
+        })}
+      </div>
+      {keepRequiredHours && (
+        <div className="mt-3">
+          <label htmlFor="closed-day-signup-hours" className="block text-xs font-medium text-surface-600">
+            Hours to book in Lab Sign Up this week (per class)
+          </label>
+          <input
+            id="closed-day-signup-hours"
+            type="number"
+            inputMode="numeric"
+            min="0"
+            max="40"
+            step="1"
+            value={signupHours ?? ''}
+            onChange={e => onSignupHoursChange(e.target.value)}
+            aria-describedby="closed-day-signup-hours-hint"
+            className="mt-1 w-28 min-h-[44px] px-3 py-2 border border-surface-400 rounded-lg text-sm focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-500 focus-visible:ring-offset-1"
+          />
+          <p id="closed-day-signup-hours-hint" className="mt-1 text-xs text-surface-600">
+            For example, 2 for a final exam. Leave blank to use the lab days still open.
+            If more than one closed day this week has a number, the highest is used.
+          </p>
+        </div>
+      )}
+    </fieldset>
+  )
+}
+
 // ─── Closure Impact Note (Lab Calendar edit modal) ──────────────────────────
 //
 // Shows instructors what marking a day Closed does to that week's required
@@ -1835,7 +1948,7 @@ function LabCalendarTab() {
 // calendar grid's fetch) and overlays the status being edited before save.
 // role="status" so screen readers announce the change when toggling.
 
-function ClosureImpactNote({ date, pendingStatus }) {
+function ClosureImpactNote({ date, pendingStatus, pendingKeepHours = false, pendingSignupHours = '' }) {
   const monday = mondayKeyOf(date)
   const { overlay, loading } = useClosureOverlay({ rangeStart: monday, rangeEnd: monday, enabled: !!monday })
   if (!monday) return null
@@ -1843,7 +1956,21 @@ function ClosureImpactNote({ date, pendingStatus }) {
   const closed = new Set(overlay.closedDates)
   if (pendingStatus === 'Closed') closed.add(date)
   else closed.delete(date)
-  const info = prorationForWeek({ mondayKey: monday, visibleDays: overlay.visibleDays, closedDates: closed })
+  const keepHours = new Set(overlay.keepHoursDates)
+  if (pendingStatus === 'Closed' && pendingKeepHours) keepHours.add(date)
+  else keepHours.delete(date)
+  const info = prorationForWeek({ mondayKey: monday, visibleDays: overlay.visibleDays, closedDates: closed, keepHoursDates: keepHours })
+  const fullHoursDays = info.fullHoursDates.length
+  // Example for an 8-hour class: hours to work vs. hours to book
+  const signupHoursByDate = { ...overlay.signupHoursByDate }
+  delete signupHoursByDate[date]
+  if (keepHours.has(date) && String(pendingSignupHours ?? '').trim() !== '' && Number.isFinite(Number(pendingSignupHours))) {
+    signupHoursByDate[date] = Number(pendingSignupHours)
+  }
+  const example = weekSignupRequirement(
+    buildClosureOverlay({ closedDates: closed, keepHoursDates: keepHours, signupHoursByDate, visibleDays: overlay.visibleDays }),
+    { baseHours: 8, mondayKey: monday, isFinals: false }
+  )
   const pct = Math.round(info.factor * 100)
   const thisDayCounts = overlay.visibleDays.includes(new Date(date + 'T00:00:00').getDay())
 
@@ -1865,9 +1992,16 @@ function ClosureImpactNote({ date, pendingStatus }) {
             <div>This day is not a scheduled lab day, so closing it does not change required hours.</div>
           ) : info.adjusted ? (
             <div>
-              {info.open} of {info.scheduled} lab days open
+              {info.open} of {info.scheduled} lab days {fullHoursDays > 0 ? 'count toward hours' : 'open'}
               {info.closed > 1 ? ` (${info.closed} closed days this week)` : ''}.
               Example: an 8-hour requirement becomes {prorateHours(8, info)} hours. Applies automatically on save.
+              {example.eventHours > 0 && ` Students book ${example.hours} of them in Lab Sign Up and do ${example.eventHours} at the event.`}
+            </div>
+          ) : fullHoursDays > 0 ? (
+            <div>
+              {fullHoursDays === 1 ? 'A closed day this week keeps' : `${fullHoursDays} closed days this week keep`} full hours,
+              so students still owe their normal requirement.
+              Example: for an 8-hour class, students book {example.hours} in Lab Sign Up and do {example.eventHours} at the event.
             </div>
           ) : (
             <div>All {info.scheduled} scheduled lab days are open — no adjustment.</div>

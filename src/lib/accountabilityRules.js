@@ -520,14 +520,20 @@ export function checkLeftEarlyApproved({ timeClock }) {
     help: 'Listed so a pattern is visible even when each one was excused.' }, items)
 }
 
-/** 11. Walk-ins: punched in on a day with no sign-up. */
-export function checkWalkIns({ userReport }) {
+/**
+ * 11. Walk-ins: punched in on a day with no sign-up. Excused on a Closed day
+ * that keeps full hours (an off-site event, e.g. a tournament): the lab can't
+ * be booked that day, so a punch there is exactly what was asked for.
+ */
+export function checkWalkIns({ userReport, closureOverlay }) {
+  const eventDays = closureOverlay?.keepHoursDates instanceof Set ? closureOverlay.keepHoursDates : new Set()
   const seen = new Set()
   const items = []
   for (const e of flaggedEntries(userReport)) {
     if (!e.flags?.isWalkIn) continue
     if (e.entry_type === 'Work Study' || e.entry_type === 'Volunteer' || e.entry_type === 'Club Activity') continue
     const d = entryDate(e)
+    if (eventDays.has(d)) continue
     const key = `${d}|${e._course}`
     if (seen.has(key)) continue
     seen.add(key)
@@ -538,7 +544,7 @@ export function checkWalkIns({ userReport }) {
     })
   }
   return makeCheck({ id: 'walkIns', num: 11, section: 'timeclock', label: 'Walk-ins (no sign-up)', severity: 'low', counts: true,
-    help: 'Time was logged on a day with no sign-up. Work Study, volunteer and club punches are not counted.' }, items)
+    help: 'Time was logged on a day with no sign-up. Work Study, volunteer and club punches are not counted, nor are punches on a closed day that keeps full hours (an off-site event).' }, items)
 }
 
 /** 12. Wrong class: punched under a class other than the one signed up for. */

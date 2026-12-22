@@ -18,6 +18,17 @@
  *                    no calendar row ("Not Set") count as open. Hour-level
  *                    closures inside an Open day (`closed_blocks`) do NOT
  *                    prorate.
+ *   full-hours     — a Closed day saved with `keep_required_hours` = true
+ *   closed day       (e.g. the class is working at a robotics tournament). The
+ *                    lab is closed, but the day still counts as open here, so
+ *                    it does NOT reduce the week. Default false = reduce.
+ *   work vs. book  — on such a week the hours to WORK (Time Cards, attendance:
+ *                    weekBaseRequirement) stay full, but the hours to BOOK in
+ *                    Lab Sign Up (weekSignupRequirement) are lower, because
+ *                    the rest happens at the event: the instructor's typed
+ *                    `signup_hours_per_class` when given (e.g. 2 for a final
+ *                    exam), otherwise the usual open / scheduled share.
+ *                    Anything that judges SIGN-UPS must use the second one.
  *   out-of-range   — scheduled days before the class `start_date` or after its
  *                    `end_date` (first / last partial week) also count as
  *                    not-open, so a Wednesday start is 3/5 that week.
@@ -47,12 +58,13 @@
  *                                                       → ProrationInfo
  *   prorateHours(baseHours, info)                       → number (2 dp)
  *   describeProration(info)                             → short label or ''
- *   fetchClosedLabDays({ rangeStart, rangeEnd })        → Promise<{ closedDates:Set, reasons:{} }>
+ *   fetchClosedLabDays({ rangeStart, rangeEnd })        → Promise<{ closedDates:Set, keepHoursDates:Set, signupHoursByDate:{}, reasons:{} }>
  *   fetchClosureOverlay({ rangeStart, rangeEnd })       → Promise<ClosureOverlay>
  *   fetchWeekProration({ mondayKey, classStart, classEnd }) → Promise<ProrationInfo>
  *   isFinalsWeek(mondayKey, cls)                        → boolean (matches buildClassWeeks)
  *   weekBaseRequirement(overlay, { baseHours, mondayKey, cls, isFinals }) → WeekRequirement
- *   fetchWeekRequirement({ baseHours, mondayKey, cls })  → Promise<WeekRequirement>
+ *   weekSignupRequirement(overlay, { … same … })         → WeekRequirement + workHours, eventHours, eventLabel
+ *   fetchWeekSignupRequirement({ baseHours, mondayKey, cls }) → Promise (same shape)
  *   useClosureOverlay({ rangeStart, rangeEnd, enabled }) React hook (realtime)
  *
  * Conventions honored
@@ -121,6 +133,7 @@ export function labDaysOfWeek(mondayKey, visibleDays = getCachedLabDays()) {
  * @property {boolean}  adjusted    true when factor < 1
  * @property {string[]} closedDates 'YYYY-MM-DD' dates marked Closed this week
  * @property {string[]} outOfRangeDates 'YYYY-MM-DD' dates outside the class window
+ * @property {string[]} fullHoursDates closed dates that keep full hours (counted in `open`, not in `closed`)
  * @property {number}   finalsDays  scheduled days on/after finals_start (not regular lab days)
  * @property {string[]} finalsDates
  */
@@ -128,7 +141,7 @@ export function labDaysOfWeek(mondayKey, visibleDays = getCachedLabDays()) {
 const FULL_WEEK = Object.freeze({
   scheduled: 0, open: 0, closed: 0, outOfRange: 0,
   factor: 1, adjusted: false, closedDates: [], outOfRangeDates: [],
-  finalsDays: 0, finalsDates: [],
+  finalsDays: 0, finalsDates: [], fullHoursDates: [],
 })
 
 /**
@@ -138,18 +151,20 @@ const FULL_WEEK = Object.freeze({
  * @param {string}          p.mondayKey     'YYYY-MM-DD' Monday of the week (any date is normalized)
  * @param {number[]}        [p.visibleDays] lab_visible_days (Sun=0…Sat=6); defaults to the cached setting
  * @param {Set|string[]}    [p.closedDates] dates marked Closed (any range; only this week's are used)
+ * @param {Set|string[]}    [p.keepHoursDates] Closed dates that do NOT reduce required hours
  * @param {string}          [p.classStart]  class start_date — days before it are not-open
  * @param {string}          [p.classEnd]    class end_date   — days after it are not-open
  * @param {string}          [p.finalsStart] class finals_start — days on/after it are finals days, not regular lab days
  * @returns {ProrationInfo}
  */
-export function prorationForWeek({ mondayKey, visibleDays, closedDates, classStart, classEnd, finalsStart } = {}) {
+export function prorationForWeek({ mondayKey, visibleDays, closedDates, keepHoursDates, classStart, classEnd, finalsStart } = {}) {
   const monday = mondayKeyOf(mondayKey)
   if (!monday) return { ...FULL_WEEK }
   const days = labDaysOfWeek(monday, visibleDays || getCachedLabDays())
   if (days.length === 0) return { ...FULL_WEEK }
 
   const closedSet = closedDates instanceof Set ? closedDates : new Set(closedDates || [])
+  const keepSet = keepHoursDates instanceof Set ? keepHoursDates : new Set(keepHoursDates || [])
   const start = classStart ? String(classStart).substring(0, 10) : null
   const end = classEnd ? String(classEnd).substring(0, 10) : null
   const fStart = finalsStart ? String(finalsStart).substring(0, 10) : null
@@ -157,11 +172,14 @@ export function prorationForWeek({ mondayKey, visibleDays, closedDates, classSta
   const closedHere = []
   const outOfRangeHere = []
   const finalsHere = []
+  const fullHoursHere = []
   let open = 0
   for (const d of days) {
-    if (closedSet.has(d)) { closedHere.push(d); continue }
+    const keepsHours = closedSet.has(d) && keepSet.has(d)
+    if (closedSet.has(d) && !keepsHours) { closedHere.push(d); continue }
     if ((start && d < start) || (end && d > end)) { outOfRangeHere.push(d); continue }
     if (fStart && d >= fStart) { finalsHere.push(d); continue }
+    if (keepsHours) fullHoursHere.push(d)
     open++
   }
 
@@ -178,6 +196,7 @@ export function prorationForWeek({ mondayKey, visibleDays, closedDates, classSta
     outOfRangeDates: outOfRangeHere,
     finalsDays: finalsHere.length,
     finalsDates: finalsHere,
+    fullHoursDates: fullHoursHere,
   }
 }
 
@@ -281,6 +300,40 @@ export function weekBaseRequirement(overlay, { baseHours, mondayKey, cls, isFina
   return { hours: prorateHours(nominal, closure), nominalHours: nominal, isFinals: false, finalsSplit: false, examHours: 0, closure, closureLabel: describeProration(closure) }
 }
 
+/**
+ * Hours a student must BOOK in Lab Sign Up for the week. Same as
+ * weekBaseRequirement() except in a week with a Closed day that keeps full
+ * hours, where part of the work happens at the event and can't be booked.
+ *
+ *   hours       to book: the typed signup_hours_per_class (highest one if
+ *               several days that week have a number; never more than is
+ *               owed), else the normal closure-reduced share
+ *   workHours   to work: weekBaseRequirement().hours
+ *   eventHours  workHours − hours (0 on every ordinary week)
+ *   eventLabel  '' or 'plus 6 hours at VEX State Championship'
+ *
+ * @param {ClosureOverlay} overlay
+ * @param {Object} p  same as weekBaseRequirement
+ */
+export function weekSignupRequirement(overlay, p = {}) {
+  const work = weekBaseRequirement(overlay, p)
+  const eventDates = work.closure?.fullHoursDates || []
+  const same = { ...work, workHours: work.hours, eventHours: 0, eventLabel: '' }
+  if (eventDates.length === 0) return same
+
+  const typed = eventDates.map(d => overlay.signupHoursByDate?.[d]).filter(n => typeof n === 'number')
+  const target = typed.length > 0
+    ? Math.max(...typed)
+    : weekBaseRequirement({ ...overlay, forWeek: overlay.forWeekReduced }, p).hours
+  const hours = Math.min(target, work.hours)
+  const eventHours = Math.round((work.hours - hours) * 100) / 100
+  if (eventHours <= 0) return same
+
+  const places = [...new Set(eventDates.map(d => String(overlay.reasons?.[d] || '').trim()).filter(Boolean))]
+  const eventLabel = `plus ${eventHours} hour${eventHours === 1 ? '' : 's'} at ${places.join(' and ') || 'the off-site event'}`
+  return { ...work, hours, workHours: work.hours, eventHours, eventLabel, closureLabel: eventLabel }
+}
+
 // ─── Data access ──────────────────────────────────────────────────────────────
 
 /** Read `finals_required_hours` from settings (default 2; never throws). */
@@ -303,7 +356,11 @@ export async function fetchFinalsRequiredHours() {
 /**
  * Fetch every Closed lab_calendar day in [rangeStart, rangeEnd] (date-only
  * strings, inclusive). Returns a Set of 'YYYY-MM-DD' plus a reasons map from
- * the row's `notes` (e.g. "Labor Day") for display.
+ * the row's `notes` (e.g. "Labor Day") for display. `keepHoursDates` is the
+ * subset saved with keep_required_hours — closed, but not reducing hours.
+ *
+ * select('*') rather than naming keep_required_hours: before the 20261222
+ * migration runs, naming it would fail the read and drop EVERY closure.
  *
  * lab_calendar.date is stored as fake-UTC midnight; comparing on the
  * date-only prefix is safe for a whole-day range.
@@ -311,26 +368,34 @@ export async function fetchFinalsRequiredHours() {
 export async function fetchClosedLabDays({ rangeStart, rangeEnd } = {}) {
   let q = supabase
     .from('lab_calendar')
-    .select('date, status, notes')
+    .select('*')
     .eq('status', 'Closed')
   if (rangeStart) q = q.gte('date', `${String(rangeStart).substring(0, 10)}T00:00:00`)
   if (rangeEnd) q = q.lte('date', `${String(rangeEnd).substring(0, 10)}T23:59:59`)
 
   const rows = mustData(await q, 'lab_calendar.closed.select') || []
   const closedDates = new Set()
+  const keepHoursDates = new Set()
+  const signupHoursByDate = {}
   const reasons = {}
   rows.forEach(r => {
     const key = String(r.date || '').substring(0, 10)
     if (!key) return
     closedDates.add(key)
+    if (r.keep_required_hours === true) {
+      keepHoursDates.add(key)
+      if (r.signup_hours_per_class != null) signupHoursByDate[key] = Number(r.signup_hours_per_class)
+    }
     if (r.notes) reasons[key] = r.notes
   })
-  return { closedDates, reasons }
+  return { closedDates, keepHoursDates, signupHoursByDate, reasons }
 }
 
 /**
  * @typedef {Object} ClosureOverlay
- * @property {Set<string>}          closedDates
+ * @property {Set<string>}          closedDates    every Closed day, including the full-hours ones
+ * @property {Set<string>}          keepHoursDates Closed days that do not reduce required hours
+ * @property {Object<string,number>} signupHoursByDate date → hours to book per class that week (full-hours days with a typed number)
  * @property {Object<string,string>} reasons     date → notes
  * @property {number[]}             visibleDays  lab_visible_days in effect
  * @property {(mondayKey:string, classStart?:string, classEnd?:string) => ProrationInfo} forWeek
@@ -354,10 +419,14 @@ export async function fetchClosureOverlay({ rangeStart, rangeEnd } = {}) {
   }
 
   let closedDates = new Set()
+  let keepHoursDates = new Set()
+  let signupHoursByDate = {}
   let reasons = {}
   try {
     const res = await fetchClosedLabDays({ rangeStart: padStart, rangeEnd: padEnd })
     closedDates = res.closedDates
+    keepHoursDates = res.keepHoursDates
+    signupHoursByDate = res.signupHoursByDate
     reasons = res.reasons
   } catch (err) {
     // A failed read must not silently inflate the requirement in the other
@@ -366,36 +435,43 @@ export async function fetchClosureOverlay({ rangeStart, rangeEnd } = {}) {
     console.error('fetchClosureOverlay failed:', err?.message || err)
   }
 
-  return buildClosureOverlay({ closedDates, reasons, visibleDays, finalsHours })
+  return buildClosureOverlay({ closedDates, keepHoursDates, signupHoursByDate, reasons, visibleDays, finalsHours })
 }
 
 /** Build an overlay from data already in hand (e.g. lab-signup week data). */
-export function buildClosureOverlay({ closedDates, reasons = {}, visibleDays, finalsHours = DEFAULT_FINALS_REQUIRED_HOURS } = {}) {
+export function buildClosureOverlay({ closedDates, keepHoursDates, signupHoursByDate = {}, reasons = {}, visibleDays, finalsHours = DEFAULT_FINALS_REQUIRED_HOURS } = {}) {
   const set = closedDates instanceof Set ? closedDates : new Set(closedDates || [])
+  const keepSet = keepHoursDates instanceof Set ? keepHoursDates : new Set(keepHoursDates || [])
   const days = visibleDays && visibleDays.length > 0 ? visibleDays : getCachedLabDays()
   const cache = new Map()
   return {
     closedDates: set,
+    keepHoursDates: keepSet,
+    signupHoursByDate,
     reasons,
     visibleDays: days,
     finalsHours,
     forWeek(mondayKey, classStart, classEnd, finalsStart) {
       const key = `${mondayKey}|${classStart || ''}|${classEnd || ''}|${finalsStart || ''}`
       if (cache.has(key)) return cache.get(key)
-      const info = prorationForWeek({ mondayKey, visibleDays: days, closedDates: set, classStart, classEnd, finalsStart })
+      const info = prorationForWeek({ mondayKey, visibleDays: days, closedDates: set, keepHoursDates: keepSet, classStart, classEnd, finalsStart })
       cache.set(key, info)
       return info
+    },
+    /** forWeek() as if every closed day reduced hours — the sign-up default. */
+    forWeekReduced(mondayKey, classStart, classEnd, finalsStart) {
+      return prorationForWeek({ mondayKey, visibleDays: days, closedDates: set, classStart, classEnd, finalsStart })
     },
   }
 }
 
-/** One-shot base requirement for a single week (used by the notification bell). */
-export async function fetchWeekRequirement({ baseHours, mondayKey, cls } = {}) {
+/** One-shot hours-to-book requirement for a single week (used by the notification bell). */
+export async function fetchWeekSignupRequirement({ baseHours, mondayKey, cls } = {}) {
   const monday = mondayKeyOf(mondayKey)
   const overlay = monday
     ? await fetchClosureOverlay({ rangeStart: monday, rangeEnd: monday })
     : buildClosureOverlay({ closedDates: new Set(), finalsHours: await fetchFinalsRequiredHours() })
-  return weekBaseRequirement(overlay, { baseHours, mondayKey: monday, cls })
+  return weekSignupRequirement(overlay, { baseHours, mondayKey: monday, cls })
 }
 
 /** One-shot proration for a single week. */

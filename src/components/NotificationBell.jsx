@@ -13,7 +13,7 @@ import React, { useState, useEffect, useRef, useCallback, useMemo, useReducer } 
 import { useNavigate } from 'react-router-dom';
 import { supabase } from '@/lib/supabase';
 import { subscribeWithReconnect } from '@/lib/supabaseRealtime';
-import { fetchWeekRequirement } from '@/lib/closureProration';
+import { fetchWeekSignupRequirement } from '@/lib/closureProration';
 import { useAuth } from '@/contexts/AuthContext';
 import { usePushNotifications } from '@/hooks/usePushNotifications';
 import { useDialogA11y } from '@/hooks/useDialogA11y';
@@ -587,12 +587,13 @@ export default function NotificationBell() {
             const classRow = mustData(await supabase
               .from('classes').select('required_hours, start_date, end_date, finals_start, finals_end')
               .eq('course_id', courseId).eq('status', 'Active').maybeSingle(), 'classes.select');
-            // Finals week = flat finals hours; otherwise Closed lab days prorate (program policy)
-            const req = await fetchWeekRequirement({
+            // Hours to BOOK. Finals week = flat finals hours; otherwise Closed lab days
+            // prorate, and hours done at an off-site event are not expected here.
+            const req = await fetchWeekSignupRequirement({
               baseHours: classRow?.required_hours || 0, mondayKey: weekStartStr, cls: classRow,
             });
             requiredHours = req.hours;
-            closureLabel = req.finalsSplit ? `finals start mid-week (${req.closureLabel} + ${req.examHours}h exam)` : req.isFinals ? 'finals week' : req.closureLabel;
+            closureLabel = req.eventHours > 0 ? req.eventLabel : req.finalsSplit ? `finals start mid-week (${req.closureLabel} + ${req.examHours}h exam)` : req.isFinals ? 'finals week' : req.closureLabel;
           }
         } catch {}
 
